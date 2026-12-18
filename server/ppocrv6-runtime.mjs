@@ -1,3 +1,4 @@
+import { selectClockEvidence } from "../src/time-evidence.js";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { access } from "node:fs/promises";
@@ -94,7 +95,7 @@ export function spatialText(result) {
   // direct clock crop is deliberately wider to tolerate older layouts, but on
   // current photos it can include the date/weather row and hallucinate a
   // different hour. Treat it as a fallback only.
-  const time = clockFromLines(watermark) || clockFromLines(result.timeLines);
+  const time = selectClockEvidence(result).value;
   return [
     ...(time ? [time] : []),
     date.text,
@@ -210,16 +211,19 @@ export function formatPpOcrResult(result) {
       && line.y <= result.height * 0.995
     )
     : [];
+  const timeEvidence = selectClockEvidence(result);
   return {
     ok: true,
     engine: result.engine,
     ocrText: spatialText(result),
-    timeOcrText: clockFromLines(watermarkLines) || clockFromLines(result.timeLines),
+    timeOcrText: timeEvidence.value,
+    timeEvidence,
     confidence: Number(result.confidence) || 0,
     geometry: {
       width: result.width,
       height: result.height,
-      lines: result.lines
+      lines: result.lines,
+      timeLines: result.timeLines
     }
   };
 }

@@ -4,6 +4,7 @@ const dutyDesktop = Object.freeze({
   officialStatus: () => ipcRenderer.invoke("official-status"),
   officialOpenLogin: (options) => ipcRenderer.invoke("official-open-login", options),
   officialPersonnel: (query) => ipcRenderer.invoke("official-personnel", query),
+  officialHistory: () => ipcRenderer.invoke("official-history"),
   officialQueryDay: (query) => ipcRenderer.invoke("official-query-day", query),
   officialSubmitPlan: (plan) => ipcRenderer.invoke("official-submit-plan", plan),
   officialReadback: (query) => ipcRenderer.invoke("official-readback", query),

@@ -2,13 +2,21 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
+import { readDate, selectClockEvidence } from "../src/time-evidence.js";
 import yaml from "js-yaml";
-import * as ort from "onnxruntime-web";
+import * as ort from "./inference-runtime.mjs";
+import { facilityLetterStrips } from './facility-lettering.mjs';
 
 const DET_SIZE = 1280;
 const REC_HEIGHT = 48;
 const REC_WIDTH = 320;
 let runtimePromise;
+let sceneRuntimePromise;
+async function loadSceneRuntime(root) {
+  const roots=[path.join(root,'scene-ocr'),path.join(root,'resources','scene-ocr')];
+  for(const directory of roots){try{const config=yaml.load(await readFile(path.join(directory,'inference.yml'),'utf8'));const rec=await ort.InferenceSession.create(path.join(directory,'inference.onnx'),{executionProviders:['wasm']});return {rec,dictionary:config.PostProcess.character_dict};}catch{}}
+  return null;
+}
 
 function wasmError(code, message) {
   return Object.assign(new Error(message), { code });
@@ -132,26 +140,26 @@ function cropImage(image, box, detWidth, detHeight) {
   return { image, x1, y1, x2, y2 };
 }
 
-function recTensor(crop) {
+function recTensor(crop, recWidth=REC_WIDTH) {
   const sourceWidth = Math.max(1, crop.x2 - crop.x1);
   const sourceHeight = Math.max(1, crop.y2 - crop.y1);
   const contentWidth = Math.max(
     1,
-    Math.min(REC_WIDTH, Math.ceil(REC_HEIGHT * sourceWidth / sourceHeight))
+    Math.min(recWidth, Math.ceil(REC_HEIGHT * sourceWidth / sourceHeight))
   );
-  const data = new Float32Array(3 * REC_HEIGHT * REC_WIDTH);
+  const data = new Float32Array(3 * REC_HEIGHT * recWidth);
   for (let y = 0; y < REC_HEIGHT; y += 1) {
     const sourceY = crop.y1 + (y + 0.5) * sourceHeight / REC_HEIGHT - 0.5;
     for (let x = 0; x < contentWidth; x += 1) {
       const sourceX = crop.x1 + (x + 0.5) * sourceWidth / contentWidth - 0.5;
-      const target = y * REC_WIDTH + x;
+      const target = y * recWidth + x;
       for (let channel = 0; channel < 3; channel += 1) {
         const value = bilinearPixel(crop.image, sourceX, sourceY, 2 - channel) / 255;
-        data[channel * REC_HEIGHT * REC_WIDTH + target] = (value - 0.5) / 0.5;
+        data[channel * REC_HEIGHT * recWidth + target] = (value - 0.5) / 0.5;
       }
     }
   }
-  return new ort.Tensor("float32", data, [1, 3, REC_HEIGHT, REC_WIDTH]);
+  return new ort.Tensor("float32", data, [1, 3, REC_HEIGHT, recWidth]);
 }
 
 function ctcDecode(output, dictionary) {
@@ -227,7 +235,9 @@ async function recognizeRegion(runtime, image) {
       text: decoded.text,
       score: decoded.score,
       x: crop.x1,
-      y: crop.y1
+      y: crop.y1,
+      width: crop.x2 - crop.x1,
+      height: crop.y2 - crop.y1
     });
   }
   return lines;
@@ -278,7 +288,7 @@ function cropWatermarkClock(image, {
 }
 
 export async function recognizePpOcrWasm(buffer, mimeType, {
-  root = path.resolve(".")
+  root = path.resolve("."), reviewScene = true
 } = {}) {
   const started = performance.now();
   runtimePromise ??= loadRuntime(root).catch((error) => {
@@ -321,30 +331,96 @@ export async function recognizePpOcrWasm(buffer, mimeType, {
   ]);
   // Small road signs lose detail when the full photo is reduced to DET_SIZE.
   // Overlapping scene crops retain their native resolution and omit the clock.
-  if (image.width >= 1600 && image.width > image.height) {
-    for (const [x1, x2] of [[0, 0.55], [0.45, 1]]) {
-      const y1 = 0.16;
-      const scene = cropWatermarkClock(image, { x1, y1, x2, y2: 0.62 });
+  for (const [x1,y1,x2,y2] of (image.width >= 1600 && image.width > image.height ? [[0,.16,.55,.62],[.45,.16,1,.62]] : image.width/image.height<1.6 ? [[0,.22,1,.62]] : [])) {
+      const scene = cropWatermarkClock(image, { x1, y1, x2, y2 });
       const sceneLines = await recognizeRegion(runtime, scene);
       for (const line of sceneLines) {
-        const translated = {
-          ...line,
-          x: line.x + Math.floor(image.width * x1),
-          y: line.y + Math.floor(image.height * y1)
-        };
-        if (!lines.some((existing) =>
-          existing.text === translated.text
-          && Math.abs(existing.x - translated.x) < 40
-          && Math.abs(existing.y - translated.y) < 40
-        )) lines.push(translated);
+        const translated = {...line,x:line.x+Math.floor(image.width*x1),y:line.y+Math.floor(image.height*y1)};
+        if (!lines.some(existing=>existing.text===translated.text&&Math.abs(existing.x-translated.x)<40&&Math.abs(existing.y-translated.y)<40)) lines.push(translated);
       }
+  }
+  if(lines.some(line=>/未授权位置/.test(line.text)) || !lines.some(line=>/(?:收费站|隧道|大[酉西面]山|互助[南东]|平安)/.test(line.text))){
+    const scene=cropWatermarkClock(image,{x1:.08,y1:.18,x2:.96,y2:.64});
+    const scale=1.5;
+    const resized={width:Math.round(scene.width*scale),height:Math.round(scene.height*scale),data:new Uint8Array(Math.round(scene.width*scale)*Math.round(scene.height*scale)*4)};
+    for(let y=0;y<resized.height;y++)for(let x=0;x<resized.width;x++)for(let c=0;c<4;c++)resized.data[(y*resized.width+x)*4+c]=bilinearPixel(scene,x/scale,y/scale,c);
+    for(const line of await recognizeRegion(runtime,resized)){lines.push({...line,x:line.x/scale+image.width*.08,y:line.y/scale+image.height*.18,source:'scene-detail'});}
+  }
+  const sceneCharacters=lines.filter(line=>line.y<image.height*.65&&line.y>image.height*.15&&line.height>=image.height*.008&&line.height<image.height*.10&&line.text.length<=8&&/[\u4e00-\u9fff]/.test(line.text));
+  const mergedRows=[];
+  for(const line of sceneCharacters.sort((a,b)=>a.y-b.y||a.x-b.x)){
+    const row=mergedRows.find(row=>Math.abs(row.y-line.y)<Math.max(row.height,line.height)*.55);
+    if(row){row.items.push(line);row.height=Math.max(row.height,line.height);}else mergedRows.push({y:line.y,height:line.height,items:[line]});
+  }
+  for(const row of mergedRows){
+    const candidates=row.items.sort((a,b)=>a.x-b.x);const groups=[];
+    for(const line of candidates){const group=groups.at(-1);if(group&&line.x-group.at(-1).x-group.at(-1).width<Math.max(line.height,group.at(-1).height)*4&&line.x>group.at(-1).x+2)group.push(line);else groups.push([line]);}
+    for(const group of groups.filter(group=>group.length>=2).slice(0,4)){
+      const x1=Math.max(0,Math.min(...group.map(p=>p.x))-row.height*.15),y1=Math.max(0,Math.min(...group.map(p=>p.y))-row.height*.12),x2=Math.min(image.width,Math.max(...group.map(p=>p.x+p.width))+row.height*.15),y2=Math.min(image.height,Math.max(...group.map(p=>p.y+p.height))+row.height*.12);
+      const output=await runtime.rec.run({x:recTensor({image,x1,y1,x2,y2})});const decoded=ctcDecode(output[runtime.rec.outputNames[0]],runtime.dictionary);
+      if(decoded.score>.5)lines.push({text:decoded.text,score:decoded.score,x:x1,y:y1,width:x2-x1,height:y2-y1,source:'merged-scene-sign'});
     }
   }
+  if(reviewScene)sceneRuntimePromise ??= loadSceneRuntime(root);
+  const sceneRuntime=reviewScene?await sceneRuntimePromise:null;
+  if(sceneRuntime){
+    for(const strip of facilityLetterStrips(image)){
+      const crop={image:strip.image,x1:0,y1:0,x2:strip.image.width,y2:strip.image.height};
+      const recWidth=Math.max(160,Math.min(640,Math.ceil(strip.image.width/strip.image.height*48/32)*32));
+      const output=await sceneRuntime.rec.run({x:recTensor(crop,recWidth)});
+      const decoded=ctcDecode(output[sceneRuntime.rec.outputNames[0]],sceneRuntime.dictionary);
+      if(decoded.score>=.75)lines.push({text:decoded.text,score:decoded.score,x:strip.x,y:strip.y,width:strip.width,height:strip.height,source:'facility-lettering'});
+    }
+    const rows=[];
+    for(let y=Math.floor(image.height*.15);y<image.height*.57;y++){
+      let count=0,left=image.width,right=0;
+      for(let x=Math.floor(image.width*.08);x<image.width*.94;x++){const i=(y*image.width+x)*4,r=image.data[i],g=image.data[i+1],b=image.data[i+2];if(r>95&&r>g*1.22&&r>b*1.16&&r-g>24){count++;left=Math.min(left,x);right=Math.max(right,x);}}
+      if(count>=Math.max(4,image.width*.003)){const prior=rows.at(-1);if(prior&&y-prior.y2<Math.max(5,image.height*.003)){prior.y2=y;prior.x1=Math.min(prior.x1,left);prior.x2=Math.max(prior.x2,right);prior.count+=count;}else rows.push({x1:left,x2:right,y1:y,y2:y,count});}
+    }
+    for(const row of rows.filter(p=>p.y2-p.y1>3&&p.y2-p.y1<image.height*.09&&p.x2-p.x1>20).sort((a,b)=>b.count-a.count).slice(0,5)){
+      const pad=Math.max(3,(row.y2-row.y1)*.15),crop={image,x1:Math.max(0,row.x1-pad),x2:Math.min(image.width,row.x2+pad),y1:Math.max(0,row.y1-pad),y2:Math.min(image.height,row.y2+pad)};
+      const width=Math.max(160,Math.min(960,Math.ceil((crop.x2-crop.x1)/(crop.y2-crop.y1)*48/32)*32));
+      const output=await sceneRuntime.rec.run({x:recTensor(crop,width)}),decoded=ctcDecode(output[sceneRuntime.rec.outputNames[0]],sceneRuntime.dictionary);
+      if(decoded.score>.5)lines.push({text:decoded.text,score:decoded.score,x:crop.x1,y:crop.y1,width:crop.x2-crop.x1,height:crop.y2-crop.y1,source:'red-facility-name'});
+    }
+    const candidates=lines.filter(line=>line.y>image.height*.16&&line.y<image.height*.65&&line.height>image.height*.008&&line.height<image.height*.12&&line.width<image.width*.70&&line.width>image.width*.012&&!/ETC|km|保持|车距|车辆|人工|海拔|星期|[0-9]{3}/i.test(line.text)).sort((a,b)=>b.height-a.height);
+    const selected=[];
+    for(const line of candidates){if(selected.some(p=>Math.abs(p.x-line.x)<15&&Math.abs(p.y-line.y)<15))continue;selected.push(line);if(selected.length>=18)break;}
+    for(const line of selected){const pad=Math.max(2,line.height*.12),crop={image,x1:Math.max(0,line.x-pad),y1:Math.max(0,line.y-pad),x2:Math.min(image.width,line.x+line.width+pad),y2:Math.min(image.height,line.y+line.height+pad)};const output=await sceneRuntime.rec.run({x:recTensor(crop,Math.max(160,Math.min(640,Math.ceil((crop.x2-crop.x1)/(crop.y2-crop.y1)*48/32)*32)))});const decoded=ctcDecode(output[sceneRuntime.rec.outputNames[0]],sceneRuntime.dictionary);if(decoded.score>.5)lines.push({...line,text:decoded.text,score:decoded.score,source:'server-scene-rec'});}
+  }
   const timeLines = [
-    ...directTimeLines.filter(Boolean),
-    ...focusedTimeLines,
-    ...detectedTimeLines
+    ...directTimeLines.filter(Boolean).map((line,index)=>({...line,source:`legacy-direct-${index}`})),
+    ...focusedTimeLines.map(line=>({...line,source:'focused-detector'})),
+    ...detectedTimeLines.map(line=>({...line,source:'watermark-detector'}))
   ];
+  const dateAnchor = lines.filter(line=>readDate(line.text) && line.x < image.width*.5).sort((a,b)=>b.score-a.score)[0];
+  // 日期和星期行锚定实际时钟位置，避免固定裁剪读到天气或海拔。
+  const weekAnchor = lines.find(line=>/星期/.test(line.text)&&line.x<image.width*.4);
+  const anchor = dateAnchor || weekAnchor;
+  const top = dateAnchor ? dateAnchor.y/image.height-.018 : weekAnchor ? weekAnchor.y/image.height-.07 : .60;
+  const right = dateAnchor ? Math.min(.24,Math.max(.09,dateAnchor.x/image.width+.012)) : weekAnchor ? Math.min(.24, Math.max(.09,weekAnchor.x/image.width-.012)) : .17;
+  const bottom = dateAnchor ? dateAnchor.y/image.height+.073 : weekAnchor ? weekAnchor.y/image.height+.045 : .72;
+  const clockCrop = cropWatermarkClock(image,{x1:0,y1:Math.max(0,top-.02),x2:Math.max(right,.20),y2:Math.min(1,bottom+.01)});
+  const zoomLines = await recognizeRegion(runtime,clockCrop);
+  for(const line of zoomLines)timeLines.push({...line,source:'adaptive-detector',anchored:Boolean(anchor)});
+  for(const [index,padding] of [0,.012].entries()){
+    const line=await recognizeDirectCrop(runtime,image,{x1:0,y1:Math.max(0,top-padding),x2:Math.min(.30,right+padding),y2:Math.min(1,bottom+padding)});
+    if(line)timeLines.push({...line,source:`adaptive-direct-${index}`,anchored:Boolean(anchor)});
+  }
+  const preliminary=selectClockEvidence({lines,timeLines,width:image.width,height:image.height});
+  if(!preliminary.reliable){
+    if(sceneRuntime){
+      for(const padding of [0,.012]){
+        const crop={image,x1:0,y1:Math.max(0,Math.floor(image.height*(top-padding))),x2:Math.min(image.width,Math.ceil(image.width*(right+padding))),y2:Math.min(image.height,Math.ceil(image.height*(bottom+padding)))};
+        const output=await sceneRuntime.rec.run({x:recTensor(crop,320)}),decoded=ctcDecode(output[sceneRuntime.rec.outputNames[0]],sceneRuntime.dictionary);
+        if(decoded.text)timeLines.push({...decoded,source:`server-clock-${padding}`,anchored:Boolean(anchor)});
+      }
+    }
+    // 仅对低置信照片再次检测左下水印，保留所有候选给一致性判断。
+    const region=cropWatermarkClock(image,{x1:0,y1:.52,x2:.40,y2:.83});
+    const extra=await recognizeRegion(runtime,region);
+    for(const line of extra){lines.push({...line,x:line.x,y:line.y+Math.floor(image.height*.52),source:'watermark-high-resolution'});}
+  }
   return {
     ok: true,
     engine: "ppocrv6-tiny-wasm",

@@ -1,6 +1,6 @@
 {
   "name": "qh-duty-desk",
-  "version": "0.0.11",
+  "version": "0.0.13",
   "description": "韵家口大队巡查记录工作台",
   "author": {
     "name": "blingcc",
@@ -13,7 +13,7 @@
     "dev": "node server.mjs",
     "build": "vite build",
     "test": "node --test",
-    "test:ci": "node --test test/app-lifecycle.test.cjs test/benchmark-known-daily.test.js test/benchmark-recent-daily.test.js test/credentials.test.cjs test/domain.test.js test/electron-local-server.test.cjs test/local-origin.test.js test/official-cdp-bridge.test.js test/official-plan.test.js test/official-session.test.cjs test/ppocrv6-wasm.test.js",
+    "test:ci": "node --test test/app-lifecycle.test.cjs test/benchmark-known-daily.test.js test/benchmark-recent-daily.test.js test/credentials.test.cjs test/domain.test.js test/electron-local-server.test.cjs test/local-origin.test.js test/official-cdp-bridge.test.js test/official-plan.test.js test/official-session.test.cjs test/ppocrv6-wasm.test.js test/photo-classifier.test.js test/recognition-workflow.test.js test/workbench-model.test.js",
     "benchmark:acceptance": "node scripts/benchmark-acceptance.mjs",
     "benchmark:current-ocr": "node scripts/benchmark-current-ocr.mjs",
     "benchmark:known-daily": "node scripts/benchmark-known-daily.mjs",
@@ -37,6 +37,7 @@
     "jpeg-js": "^0.4.4",
     "js-yaml": "^4.1.0",
     "lucide": "^0.468.0",
+    "onnxruntime-node": "^1.24.3",
     "onnxruntime-web": "^1.27.0",
     "pngjs": "^7.0.0"
   },
@@ -53,8 +54,11 @@
     },
     "asar": true,
     "asarUnpack": [
+      "package.json",
       "server/**/*",
+      "src/time-evidence.js",
       "node_modules/onnxruntime-web/**/*",
+      "node_modules/onnxruntime-node/**/*",
       "node_modules/onnxruntime-common/**/*",
       "node_modules/flatbuffers/**/*",
       "node_modules/guid-typescript/**/*",
@@ -70,6 +74,7 @@
       "dist/**/*",
       "electron/**/*",
       "server/**/*",
+      "src/time-evidence.js",
       "!electron/**/*.messy",
       "package.json"
     ],
@@ -77,6 +82,14 @@
       {
         "from": "resources/ppocrv6",
         "to": "ocr/models"
+      },
+      {
+        "from": "resources/scene-ocr",
+        "to": "scene-ocr"
+      },
+      {
+        "from": "resources/scene-vision",
+        "to": "scene-vision"
       }
     ],
     "mac": {

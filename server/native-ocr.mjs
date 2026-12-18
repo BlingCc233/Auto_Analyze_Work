@@ -1,3 +1,4 @@
+import {sceneEvidence} from './scene-vision.mjs';
 import path from "node:path";
 import { formatPpOcrResult } from "./ppocrv6-runtime.mjs";
 import {
@@ -56,9 +57,9 @@ export async function recognizeNativeImage(input, {
 } = {}) {
   const { buffer, mimeType } = decodeImage(input);
   try {
-    return formatPpOcrResult(
-      await recognizePpOcrWasm(buffer, mimeType, { root })
-    );
+    const result=formatPpOcrResult(await recognizePpOcrWasm(buffer, mimeType, { root }));
+    try{result.sceneEvidence=await sceneEvidence(buffer,mimeType,{root});}catch{result.sceneEvidence=null;}
+    return result;
   } catch (error) {
     if (error?.code === "PPOCRV6_START_FAILED") {
       throw nativeOcrError("NATIVE_OCR_START_FAILED", error.message);

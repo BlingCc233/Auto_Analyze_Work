@@ -17,10 +17,11 @@ const {
   rememberCredentials
 } = require(credentialsPath);
 
-test("credential payload decodes distinct accounts without plaintext source", () => {
+test("public application has no embedded account credentials", () => {
   const source = readFileSync(credentialsPath, "utf8");
 
-  assert.equal(CREDENTIALS.length, 16);
+  assert.equal(CREDENTIALS.length, 0);
+  assert.equal(/const\s+PAYLOAD\s*=/.test(source), false);
   assert.equal(new Set(listUsernames()).size, CREDENTIALS.length);
 
   for (const credential of CREDENTIALS) {

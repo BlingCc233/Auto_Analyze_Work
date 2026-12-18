@@ -1,3 +1,4 @@
+const { recordAuthorship } = require("./history-authorship.cjs");
 const { createHash, randomBytes, timingSafeEqual } = require("node:crypto");
 const { readFile, stat } = require("node:fs/promises");
 const { basename, extname } = require("node:path");
@@ -79,7 +80,7 @@ const REQUIRED_PAYLOAD_FIELDS = Object.freeze({
   record: [
     "checkStartTime", "checkEndTime", "checkCategory", "checkType", "address",
     "cateId", "cateName", "roadCondition", "drivingDirection", "roadNum", "roadName", "describes",
-    "personIds", "personName", "listPer"
+    "personIds", "personName", "listPer", "startKilometer", "startMeter", "endKilometer", "endMeter"
   ],
   journal: [
     "title", "patrolType", "startCheckTime", "endCheckTime", "weather",
@@ -667,7 +668,7 @@ function sanitizeForRenderer(value, depth = 0, seen = new WeakSet()) {
   if (seen.has(value)) return "[CIRCULAR]";
   seen.add(value);
   if (Array.isArray(value)) {
-    return value.slice(0, 1000).map((entry) => sanitizeForRenderer(entry, depth + 1, seen));
+    return value.slice(0, 10000).map((entry) => sanitizeForRenderer(entry, depth + 1, seen));
   }
   const output = {};
   for (const [key, entry] of Object.entries(value)) {
@@ -2570,6 +2571,49 @@ class OfficialSession {
     };
   }
 
+  async history() {
+    await this._assertAuthenticated();
+    const rows = [];
+    let total = Infinity;
+    let fetched = 0;
+    let excluded = 0;
+    let unknownCreator = 0;
+    for (let current = 1; fetched < total; current += 1) {
+      const response = await this._request({
+        url: API.recordList,
+        method: "get",
+        params: { current, size: 200 }
+      });
+      const page = responseRecords(response, "读取巡查历史");
+      total = Number(response?.data?.total ?? page.length);
+      if (!page.length) break;
+      fetched += page.length;
+      for (const row of page) {
+        const people = Array.isArray(row.listPer) ? row.listPer : [];
+        const authorship = recordAuthorship(row);
+        if (authorship.excludedCreator) excluded += 1;
+        if (!authorship.creatorId) unknownCreator += 1;
+        rows.push({
+          ...authorship,
+          recordId: row.recordId,
+          recordNum: row.recordNum,
+          checkStartTime: row.checkStartTime,
+          checkEndTime: row.checkEndTime,
+          personNames: row.personNames || people.map(p => p.personName).join(";"),
+          roadNum: row.roadNum,
+          roadName: row.roadName,
+          describes: row.describes,
+          startKilometer: row.startKilometer,
+          startMeter: row.startMeter,
+          endKilometer: row.endKilometer,
+          endMeter: row.endMeter
+        });
+      }
+      if (current > 1000) throw new OfficialSessionError("HISTORY_PAGINATION", "历史列表分页异常");
+    }
+    return sanitizeForRenderer({ ok: true, total: fetched, excluded, unknownCreator, trainingCount: rows.filter(row => row.trainingEligible).length, records: rows });
+  }
+
   async queryDay(input) {
     const query = normalizeQueryDay(input);
     await this._assertAuthenticated();
@@ -3276,11 +3320,16 @@ class OfficialSession {
         const { item, action, existing } = operation;
         if (action === "reuse") {
           recordIds.set(item.clientRef, existing.recordId);
+          const detail = await this._recordDetail(existing.recordId);
+          if (!recordEquivalent(detail, item.payload) || item.attachments.some(file => !(detail.listAtt || []).some(a => a.name === file.name && a.storageId))) {
+            throw new OfficialSessionError("READBACK_FAILED", "复用现场记录时内容或照片已变化");
+          }
           results.records.push({
             clientRef: item.clientRef,
             action,
             recordId: existing.recordId,
-            readback: summaryForExisting("record", existing)
+            readback: summaryForExisting("record", detail),
+            attachments: (detail.listAtt || []).map(a => ({storageId:a.storageId,name:a.name}))
           });
           continue;
         }
@@ -3404,11 +3453,17 @@ class OfficialSession {
       for (const operation of preflight.operations.journals) {
         const { item, action, existing } = operation;
         if (action === "reuse") {
+          const readback = await this._journalReadback(existing.checklogId);
+          const linkedIds = item.recordRefs.map(ref => recordIds.get(ref));
+          if (!equalSets(readback.records.map(r => r.recordId), linkedIds)) {
+            throw new OfficialSessionError("READBACK_FAILED", "复用日志时关联现场记录不一致");
+          }
           results.journals.push({
             clientRef: item.clientRef,
             action,
             checklogId: existing.checklogId,
-            readback: summaryForExisting("journal", existing)
+            readback: summaryForExisting("journal", readback.journal),
+            recordIds: readback.records.map(r => r.recordId)
           });
           continue;
         }

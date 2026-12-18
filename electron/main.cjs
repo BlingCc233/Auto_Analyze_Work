@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, safeStorage } = require("electron");
+const { app, BrowserWindow, ipcMain, session, safeStorage, Menu } = require("electron");
 const { join } = require("node:path");
 const { createAppLifecycle } = require("./app-lifecycle.cjs");
 const { startLocalServer } = require("./local-server.cjs");
@@ -226,6 +226,7 @@ function registerOfficialHandlers() {
     });
   });
   registerHandler("official-personnel", (payload) => officialSession.listPersonnel(payload));
+  registerHandler("official-history", () => officialSession.history());
   registerHandler("official-query-day", (payload) => officialSession.queryDay(payload));
   registerHandler("official-submit-plan", (payload) => officialSession.submitPlan(payload));
   registerHandler("official-readback", (payload) => officialSession.readback(payload));
@@ -237,7 +238,8 @@ function registerOfficialHandlers() {
   // 自动登录：前端提交手动输入的账号和密码；仅在验证成功后才记住该凭据。
   registerHandler("official-auto-login", (payload) => {
     const username = String(payload?.username || "").trim();
-    const password = String(payload?.password || "");
+    const saved = findStoredCredentials(username) || findCredentials(username);
+    const password = String(payload?.password || saved?.password || "");
     if (!username || !password) {
       return { ok: false, error: { code: "INVALID_CREDENTIAL", message: "请输入登录账号和密码" } };
     }
@@ -262,6 +264,7 @@ function registerOfficialHandlers() {
 if (!hasSingleInstanceLock) {
   app.quit();
 } else app.whenReady().then(async () => {
+  Menu.setApplicationMenu(null);
   const appRoot = app.isPackaged ? app.getAppPath() : join(__dirname, "..");
   const dailyRoot = app.isPackaged
     ? join(app.getPath("documents"), "韵家口巡查工作台", "daily")

@@ -438,6 +438,10 @@ export class CdpOfficialBridge {
     return this.status();
   }
 
+  async history() {
+    return (await this._connectBest()).official.history();
+  }
+
   async queryDay(payload) {
     return (await this._connectBest()).official.queryDay(payload);
   }
@@ -592,6 +596,7 @@ export class CdpOfficialBridge {
       status: () => this.status(),
       openLogin: () => this.openLogin(payload),
       personnel: () => this.personnel(payload),
+      history: () => this.history(),
       queryDay: () => this.queryDay(payload),
       submitPlan: () => this.submitPlan(payload),
       readback: () => this.readback(payload),

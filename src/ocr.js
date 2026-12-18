@@ -56,7 +56,11 @@ export async function recognizePatrolImage(source, onProgress) {
     ocrText: result.ocrText || "",
     timeOcrText: result.timeOcrText || "",
     confidence: Number(result.confidence) || 0,
-    engine: result.engine
+    engine: result.engine,
+    geometry: result.geometry,
+    timeEvidence: result.timeEvidence,
+    sceneEvidence: result.sceneEvidence,
+    landmarkEvidence: result.landmarkEvidence
   };
 }
 

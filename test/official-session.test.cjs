@@ -61,6 +61,7 @@ function validPlan() {
           drivingDirection: "全程",
           roadNum: "G6",
           roadName: "京藏高速公路西过境段",
+          startKilometer: "1800", startMeter: "500", endKilometer: "1836", endMeter: "0",
           describes: "巡查西过境段，沿线道路及附属设施正常。",
           personIds: "person-ning,person-yang,",
           personName: "宁戎,杨富强,",

@@ -12,7 +12,7 @@ import { recognizeNativeImage } from "./server/native-ocr.mjs";
 const root = resolve(".");
 const dailyRoot = resolve(root, "daily");
 const images = new Set([".jpg", ".jpeg", ".png"]);
-const officialBridge = new CdpOfficialBridge();
+const officialBridge = new CdpOfficialBridge({ cdpEndpoint: process.env.CDP_ENDPOINT || "http://127.0.0.1:9222" });
 const MAX_JSON_BYTES = 80 * 1024 * 1024;
 const port = Number(process.env.PORT || 5173);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid PORT");
@@ -88,6 +88,7 @@ const officialOperations = new Map([
   ["GET /api/official/status", "status"],
   ["POST /api/official/open-login", "openLogin"],
   ["POST /api/official/personnel", "personnel"],
+  ["POST /api/official/history", "history"],
   ["POST /api/official/query-day", "queryDay"],
   ["POST /api/official/submit-plan", "submitPlan"],
   ["POST /api/official/readback", "readback"],

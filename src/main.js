@@ -1,2179 +1,993 @@
-import {
-  AlertCircle,
-  ArrowRight,
-  CalendarDays,
-  CarFront,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  Circle,
-  ClipboardCheck,
-  Clock3,
-  CloudSun,
-  Copy,
-  createIcons,
-  Eye,
-  ExternalLink,
-  FileImage,
-  FileText,
-  FolderOpen,
-  ImagePlus,
-  Images,
-  ListChecks,
-  LoaderCircle,
-  LockKeyhole,
-  LogIn,
-  LogOut,
-  MapPin,
-  RefreshCw,
-  Route,
-  RotateCcw,
-  ScanLine,
-  ShieldCheck,
-  SquareCheckBig,
-  Trash2,
-  Undo2,
-  Users,
-  X,
-  XCircle
-} from "lucide";
-import {
-  ROUTES,
-  buildDraft,
-  buildJournalDraft,
-  buildRoadBulletin,
-  classifyImage,
-  dateFromOcr,
-  groupRoutePhotos,
-  inferRouteTimeRange,
-  placeAssignment,
-  resolvePhotoAssignments,
-  summarizePatrolWeather,
-  toDisplayDate,
-  weatherFromOcr
-} from "./domain.js";
-import { recognizePatrolImage } from "./ocr.js";
-import { isTrustedLocalAppOrigin } from "./local-origin.js";
-import {
-  OFFICIAL_PERSONNEL,
-  OFFICIAL_PROFILE,
-  buildOfficialSubmitPlan,
-  registerOfficialPersonnel
-} from "./official-plan.js";
 import "./styles.css";
+import { createIcons, icons } from "lucide";
+import {
+  PERSONNEL,
+  PATROL_VEHICLES,
+  ROADS,
+  POINTS,
+  TYPES,
+  today,
+  uid,
+  createPatrol,
+  createEvent,
+  segmentLength,
+  buildNarrative,
+  validatePatrol,
+  buildPlan,
+  normalizePatrolRecord,
+  normalizePatrolMileage,
+  patrolMileageRoutes,
+} from "./workbench-model.js";
+import { classifyPhotoBatch, acceptedEvent, batchSummary, routeSegments } from "./photo-classifier.js";
+import { recognizePatrolImage } from "./ocr.js";
+import { refreshRecognition, reviewCandidates, applyReviewCandidate } from './recognition-workflow.js';
+import { routeNarrative } from './patrol-narrative.js';
+import { syncScheduler, submissionPlan, verifySubmission } from './submission-workflow.js';
+import { HISTORICAL_MILEAGE_REFERENCE, suggestedMileage } from './mileage-reference.js';
 
-const OFFICIAL_URL = "http://110.167.233.70:8084/#/dutyRecord";
-const DEFAULT_CREDENTIAL_USER = "李彩燕";
-const CREDENTIAL_PREFERENCE_KEY = "qh-patrol:last-credential-user";
-const ROUTE_KEYS = Object.keys(ROUTES);
-const ROUTE_BADGES = { g6: "G6", west: "G6 西过境", s101: "S101" };
-const PHOTO_EVENT_OPTIONS = [
-  ["", "常规巡查"],
-  ["accident", "事故处理"],
-  ["construction", "施工监管"],
-  ["overload", "超限治理"],
-  ["facility-survey", "路域设施勘察"]
-];
-const PHOTO_EVENT_LABELS = Object.fromEntries(PHOTO_EVENT_OPTIONS);
-const PERSONNEL = Object.keys(OFFICIAL_PERSONNEL);
-const PATROL_VEHICLES = ["青A99R18", "青A8A971"];
-const DEFAULT_OFFICERS_BY_VEHICLE = {
-  "青A99R18": ["张景雲"],
-  "青A8A971": ["宁戎"]
-};
-const WEATHER_OPTIONS = ["晴", "多云", "阴", "小雨", "中雨", "大雨", "雪", "雾"];
-const WORKFLOW_STEPS = [
-  ["source", "照片准备"],
-  ["ocr", "OCR 识别"],
-  ["group", "线路归集"],
-  ["login", "登录会话"],
-  ["query", "同日查重"],
-  ["preflight", "写入预检"],
-  ["submit", "新增 / 复用"],
-  ["readback", "回读校验"]
-];
-
-function storedCredentialUser() {
-  try {
-    return String(window.localStorage.getItem(CREDENTIAL_PREFERENCE_KEY) || "").trim();
-  } catch {
-    return "";
-  }
-}
-
-function rememberCredentialUser(username) {
-  const value = String(username || "").trim();
-  if (!value) return;
-  try {
-    window.localStorage.setItem(CREDENTIAL_PREFERENCE_KEY, value);
-  } catch {
-    // A disabled storage backend must not block login.
-  }
-}
-
-function chinaDate() {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit"
-  }).formatToParts(new Date());
-  const value = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-  return `${value.year}-${value.month}-${value.day}`;
-}
-
-function emptyWorkflow() {
-  return Object.fromEntries(WORKFLOW_STEPS.map(([key]) => [
-    key,
-    { status: "pending", detail: "" }
-  ]));
-}
-
-const state = {
-  date: chinaDate(),
-  businessDate: "",
-  weather: "",
-  confirmedCondition: "畅通",
-  // 自动登录
-  credentialUsers: [],
-  selectedCredentialUser: storedCredentialUser(),
-  credentialPassword: "",
-  autoLoggingIn: false,
-  loggingOut: false,
-  autoLoginError: "",
-  photos: [],
-  loadingFolder: false,
-  running: false,
-  runNonce: 0,
-  selectedPhoto: null,
-  inspectorMode: "photo",
-  selectedRoute: "g6",
-  selectedOutput: "record",
-  postSubmitVerified: false,
-  routeProfiles: {
-    g6: {
-      vehicle: "青A99R18",
-      officers: ["张景雲"],
-      startTime: "08:00",
-      endTime: "12:00",
-      timeManual: false
-    },
-    west: {
-      vehicle: "青A8A971",
-      officers: ["宁戎"],
-      startTime: "08:00",
-      endTime: "12:00",
-      timeManual: false
-    },
-    s101: {
-      vehicle: "",
-      officers: [],
-      startTime: "08:00",
-      endTime: "12:00",
-      timeManual: false
-    }
-  },
-  narrativeOverrides: {},
-  workflow: emptyWorkflow(),
-  workflowMessage: "等待照片",
-  workflowPercent: 0,
-  currentFile: "",
-  desktopStatus: null,
-  personnelSynchronized: false,
-  existingDay: null,
-  preflight: null,
-  submitResult: null,
-  readbackResult: null,
-  rollback: null,
-  rollbackResult: null,
-  issues: [],
-  activity: [],
-  dirtyAfterSubmit: false,
-  toast: ""
-};
-
-const ICONS = {
-  AlertCircle,
-  ArrowRight,
-  CalendarDays,
-  CarFront,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  Circle,
-  ClipboardCheck,
-  Clock3,
-  CloudSun,
-  Copy,
-  Eye,
-  ExternalLink,
-  FileImage,
-  FileText,
-  FolderOpen,
-  ImagePlus,
-  Images,
-  ListChecks,
-  LoaderCircle,
-  LockKeyhole,
-  LogIn,
-  LogOut,
-  MapPin,
-  RefreshCw,
-  Route,
-  RotateCcw,
-  ScanLine,
-  ShieldCheck,
-  SquareCheckBig,
-  Trash2,
-  Undo2,
-  Users,
-  X,
-  XCircle
-};
-
-const $ = (selector) => document.querySelector(selector);
-const icon = (name, size = 18, className = "") =>
-  `<i data-lucide="${name}" class="${className}" style="width:${size}px;height:${size}px" aria-hidden="true"></i>`;
-
-function escapeHtml(value = "") {
-  return String(value).replace(
+const root = document.querySelector("#app");
+const escape = (v = "") =>
+  String(v ?? "").replace(
     /[&<>"']/g,
-    (character) => ({
-      "&": "&amp;",
-      "<": "&lt;",
-      ">": "&gt;",
-      '"': "&quot;",
-      "'": "&#39;"
-    })[character]
+    (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ],
   );
-}
-
-function routeKeyForDraft(draft) {
-  return draft.routeKey
-    || ROUTE_KEYS.find((routeKey) => ROUTES[routeKey].code === draft.routeCode)
-    || "";
-}
-
-function draftsForCurrentPhotos() {
-  const includedTimes = state.photos
-    .filter((photo) => photo.include !== false && /^\d{2}:\d{2}$/.test(photo.time || ""))
-    .map((photo) => photo.time)
-    .sort();
-  const firstTime = includedTimes[0] || "";
-  const lastTime = includedTimes.at(-1) || "";
-  return ROUTE_KEYS.map((routeKey) => {
-    const profile = state.routeProfiles[routeKey];
-    const routeTimes = state.photos
-      .filter((photo) => photo.routeKey === routeKey && photo.include !== false && /^\d{2}:\d{2}$/.test(photo.time || ""))
-      .map((photo) => photo.time)
-      .sort();
-    const draft = buildDraft({
-      date: state.date,
-      routeKey,
-      vehicle: profile.vehicle,
-      officers: profile.officers,
-      startTime: profile.startTime,
-      endTime: profile.endTime,
-      photos: state.photos,
-      confirmedCondition: state.confirmedCondition,
-      startsFromBrigade: !routeTimes.length || routeTimes[0] === firstTime,
-      endsAtBrigade: !routeTimes.length || routeTimes.at(-1) === lastTime
-    });
-    if (Object.hasOwn(state.narrativeOverrides, routeKey)) {
-      draft.narrative = state.narrativeOverrides[routeKey];
-    }
-    return draft;
-  });
-}
-
-function usableDrafts(drafts = draftsForCurrentPhotos()) {
-  return drafts.filter((draft) => draft.readiness.included.length > 0);
-}
-
-function generatedOutputs(drafts = draftsForCurrentPhotos()) {
-  const usable = usableDrafts(drafts);
-  const routeKeys = usable.map(routeKeyForDraft).filter(Boolean);
-  return {
-    drafts,
-    usable,
-    journal: buildJournalDraft({ date: state.date, drafts: usable }),
-    bulletin: buildRoadBulletin({
-      date: state.date,
-      weather: state.weather === inferWeather(state.photos) ? summarizePatrolWeather(state.photos) || state.weather : state.weather,
-      routeKeys,
-      confirmedCondition: state.confirmedCondition
-    })
-  };
-}
-
-function desktopMethod(name) {
-  const bridge = window.dutyDesktop;
-  if (!bridge) return null;
-  const aliases = {
-    status: ["status", "officialStatus"],
-    openLogin: ["openLogin", "officialOpenLogin", "openOfficial"],
-    personnel: ["personnel", "officialPersonnel"],
-    queryDay: ["queryDay", "officialQueryDay"],
-    submitPlan: ["submitPlan", "officialSubmitPlan"],
-    readback: ["readback", "officialReadback"],
-    rollback: ["rollback", "officialRollback"],
-    autoLogin: ["autoLogin", "officialAutoLogin"],
-    credentials: ["credentials", "officialCredentials"],
-    logout: ["logout", "officialLogout"]
-  };
-  const methodName = aliases[name]?.find((candidate) => typeof bridge[candidate] === "function");
-  return methodName ? bridge[methodName].bind(bridge) : null;
-}
-
-const WEB_OFFICIAL_ENDPOINTS = Object.freeze({
-  status: ["GET", "/api/official/status"],
-  openLogin: ["POST", "/api/official/open-login"],
-  personnel: ["POST", "/api/official/personnel"],
-  queryDay: ["POST", "/api/official/query-day"],
-  submitPlan: ["POST", "/api/official/submit-plan"],
-  readback: ["POST", "/api/official/readback"],
-  rollback: ["POST", "/api/official/rollback"],
-  autoLogin: ["POST", "/api/official/auto-login"],
-  credentials: ["GET", "/api/official/credentials"],
-  logout: ["POST", "/api/official/logout"]
-});
-
-function hasLocalWebBridge() {
-  return isTrustedLocalAppOrigin();
-}
-
-function webOfficialMethod(name) {
-  const endpoint = WEB_OFFICIAL_ENDPOINTS[name];
-  if (!endpoint || !hasLocalWebBridge()) return null;
-  return async (payload) => {
-    const [method, path] = endpoint;
-    const response = await fetch(path, {
-      method,
-      cache: "no-store",
-      credentials: "same-origin",
-      headers: method === "POST" ? { "content-type": "application/json" } : {},
-      ...(method === "POST" ? { body: JSON.stringify(payload ?? {}) } : {})
-    });
-    if (!response.ok) throw new Error(`本地自动化服务返回HTTP ${response.status}`);
-    return response.json();
-  };
-}
-
-function officialMethod(name) {
-  return desktopMethod(name) || webOfficialMethod(name);
-}
-
-function hasDesktopBridge() {
-  return ["status", "openLogin", "personnel", "queryDay", "submitPlan", "readback", "rollback"]
-    .every((name) => officialMethod(name));
-}
-
-async function callDesktop(name, payload) {
-  const method = officialMethod(name);
-  if (!method) {
-    const error = new Error("本地自动化桥接不可用");
-    error.code = "AUTOMATION_BRIDGE_REQUIRED";
-    throw error;
-  }
-  const result = payload === undefined ? await method() : await method(payload);
-  if (!result?.ok) {
-    const error = new Error(result?.error?.message || `${name}执行失败`);
-    error.code = result?.error?.code || "DESKTOP_OPERATION_FAILED";
-    error.details = result?.error?.details;
-    error.result = result;
-    throw error;
-  }
-  return result;
-}
-
-function setStep(key, status, detail = "") {
-  state.workflow[key] = { status, detail };
-  render();
-}
-
-function resetWorkflow() {
-  state.workflow = emptyWorkflow();
-  state.workflowMessage = "准备开始";
-  state.workflowPercent = 0;
-  state.currentFile = "";
-  state.issues = [];
-  state.preflight = null;
-  state.rollbackResult = null;
-}
-
-function addActivity(message, level = "info") {
-  state.activity.unshift({
-    message,
-    level,
-    time: new Intl.DateTimeFormat("zh-CN", {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hour12: false
-    }).format(new Date())
-  });
-  state.activity = state.activity.slice(0, 12);
-}
-
-function showToast(message) {
-  state.toast = message;
-  render();
-  window.clearTimeout(showToast.timer);
-  showToast.timer = window.setTimeout(() => {
-    state.toast = "";
-    render();
-  }, 2200);
-}
-
-function markDirty(message = "内容已修改，重新运行将查重并新增、更新或复用当天记录") {
-  if (state.submitResult) state.dirtyAfterSubmit = true;
-  state.postSubmitVerified = false;
-  state.preflight = null;
-  state.readbackResult = null;
-  if (message) addActivity(message);
-}
-
-function releasePhotoUrls(photos) {
-  for (const photo of photos) {
-    if (photo.objectUrl && photo.url) URL.revokeObjectURL(photo.url);
-  }
-}
-
-function cleanImageFiles(fileList) {
-  return [...fileList].filter((file) =>
-    /^image\/(?:jpeg|png)$/i.test(file.type)
-    || /\.(?:jpe?g|png)$/i.test(file.name)
-  );
-}
-
-function unverifiedPhoto(fileName) {
-  const suggestion = classifyImage({ fileName });
-  return {
-    ...suggestion,
-    originalName: fileName,
-    recognized: false,
-    include: false,
-    confidence: suggestion.confidence === "excluded" ? "excluded" : "pending",
-    reason: "等待 OCR 识别。",
-    proposedName: suggestion.proposedName || fileName
-  };
-}
-
-function useFiles(fileList) {
-  const files = cleanImageFiles(fileList);
-  if (!files.length) {
-    state.issues = [{ severity: "error", title: "没有可读取的图片", detail: "支持 JPG、JPEG 和 PNG。" }];
-    render();
-    return;
-  }
-  releasePhotoUrls(state.photos);
-  resetAutomaticRouteTimes();
-  state.photos = files.map((file, sourceIndex) => ({
-    file,
-    url: URL.createObjectURL(file),
-    objectUrl: true,
-    sourceIndex,
-    ...unverifiedPhoto(file.name)
-  }));
-  state.selectedPhoto = state.photos[0]?.sourceIndex ?? null;
-  state.inspectorMode = "photo";
-  state.narrativeOverrides = {};
-  state.existingDay = null;
-  state.submitResult = null;
-  state.readbackResult = null;
-  state.rollback = null;
-  state.dirtyAfterSubmit = false;
-  state.postSubmitVerified = false;
-  resetWorkflow();
-  state.workflow.source = { status: "done", detail: `${files.length} 张` };
-  state.workflowMessage = "照片已载入";
-  addActivity(`已载入 ${files.length} 张照片`);
-  render();
-}
-
-function normalizedPhotos(photos) {
-  const normalized = Object.values(groupRoutePhotos(photos)).flat();
-  const byIndex = new Map(normalized.map((photo) => [photo.sourceIndex, photo]));
-  return photos.map((photo) => {
-    const match = byIndex.get(photo.sourceIndex);
-    return match
-      ? {
-        ...photo,
-        proposedName: match.proposedName,
-        sequence: match.sequence,
-        patrolGroup: match.patrolGroup,
-        recordGroup: match.recordGroup
-      }
-      : photo;
-  });
-}
-
-function resetAutomaticRouteTimes() {
-  for (const profile of Object.values(state.routeProfiles)) {
-    profile.timeManual = false;
-  }
-}
-
-function synchronizeRouteTimes(photos = state.photos) {
-  for (const routeKey of ROUTE_KEYS) {
-    const profile = state.routeProfiles[routeKey];
-    if (profile.timeManual) continue;
-    const inferred = inferRouteTimeRange(routeKey, photos);
-    if (!inferred) continue;
-    profile.startTime = inferred.startTime;
-    profile.endTime = inferred.endTime;
-  }
-}
-
-function inferWeather(photos) {
-  const counts = new Map();
-  for (const photo of photos) {
-    const value = photo.weather || weatherFromOcr(photo.ocrText || "");
-    if (value) counts.set(value, (counts.get(value) || 0) + 1);
-  }
-  return [...counts.entries()].sort((left, right) => right[1] - left[1])[0]?.[0] || "";
-}
-
-function isCancelled(nonce) {
-  return nonce !== state.runNonce;
-}
-
-async function recognizePhotos({ force = false, nonce = state.runNonce } = {}) {
-  const targets = state.photos
-    .map((photo, index) => ({ photo, index }))
-    .filter(({ photo }) => force || !photo.recognized);
-  if (!targets.length) {
-    state.photos = normalizedPhotos(resolvePhotoAssignments(state.photos));
-    synchronizeRouteTimes();
-    setStep("ocr", "done", `${state.photos.length} 张已识别`);
-    return;
-  }
-
-  setStep("ocr", "active", `0/${targets.length}`);
-  let completed = 0;
-  for (const { photo, index } of targets) {
-    if (isCancelled(nonce)) throw new Error("任务已停止");
-    state.currentFile = photo.originalName;
-    state.workflowMessage = `正在识别 ${photo.originalName}`;
-    let lastReported = -10;
-    render();
-    try {
-      const result = await recognizePatrolImage(photo.file || photo.url, (progress) => {
-        const percent = Math.round(progress * 100);
-        if (percent - lastReported < 10 && percent !== 100) return;
-        lastReported = percent;
-        state.workflow.ocr.detail = `${completed + 1}/${targets.length} · ${percent}%`;
-        state.workflowPercent = Math.round(((completed + progress) / targets.length) * 42);
-        render();
-      });
-      const classified = classifyImage({
-        fileName: photo.originalName,
-        ocrText: result.ocrText,
-        timeOcrText: result.timeOcrText
-      });
-      const recognized = {
-        ...photo,
-        ...classified,
-        recognized: true,
-        ocrConfidence: result.confidence,
-        ocrError: ""
-      };
-      if (photo.manualAssignment) {
-        Object.assign(recognized, {
-          routeKey: photo.routeKey,
-          routeOptions: photo.routeOptions,
-          pointId: photo.pointId,
-          place: photo.place,
-          semanticPoint: photo.semanticPoint,
-          sequence: photo.sequence,
-          confidence: photo.confidence,
-          include: photo.include,
-          nameBase: photo.nameBase,
-          proposedName: photo.proposedName,
-          standardName: photo.standardName,
-          event: photo.event,
-          reason: photo.reason,
-          shared: false,
-          manualAssignment: true
-        });
-      }
-      if (photo.manualTime) recognized.time = photo.time;
-      if (photo.manualEvent) {
-        recognized.event = photo.event || "";
-        recognized.manualEvent = true;
-      }
-      if (photo.manualName) {
-        recognized.nameBase = photo.nameBase;
-        recognized.proposedName = photo.proposedName;
-        recognized.standardName = photo.standardName;
-        recognized.manualName = true;
-      }
-      state.photos[index] = recognized;
-    } catch (error) {
-      state.photos[index] = {
-        ...photo,
-        recognized: true,
-        include: false,
-        confidence: "review",
-        ocrError: error?.message || "OCR 失败",
-        reason: "OCR 失败，需重新识别或人工修正。"
-      };
-    }
-    completed += 1;
-    state.workflow.ocr.detail = `${completed}/${targets.length}`;
-    state.workflowPercent = Math.round((completed / targets.length) * 42);
-    render();
-  }
-
-  setStep("ocr", "done", `${state.photos.length} 张`);
-  setStep("group", "active", "分析并行车辆与线路拓扑");
-  state.photos = normalizedPhotos(resolvePhotoAssignments(state.photos));
-  synchronizeRouteTimes();
-  if (!state.weather) state.weather = inferWeather(state.photos);
-  state.workflowPercent = 50;
-  const routeCount = usableDrafts().length;
-  setStep("group", "done", `${routeCount} 条线路`);
-  state.workflowMessage = `已归集 ${routeCount} 条线路`;
-}
-
-function collectIssues(drafts = draftsForCurrentPhotos()) {
-  const issues = [];
-  const usable = usableDrafts(drafts);
-  if (!state.photos.length) {
-    issues.push({ severity: "error", title: "没有照片", detail: "请选择或拖入当日巡查图片。" });
-    return issues;
-  }
-  if (!usable.length) {
-    issues.push({ severity: "error", title: "没有可提交线路", detail: "当前图片尚未归集到三条管辖线路。" });
-  }
-  if (!state.weather) {
-    issues.push({ severity: "error", title: "天气未识别", detail: "请选择当日天气后重新运行。" });
-  }
-
-  const names = new Map();
-  const unresolved = state.photos.filter((photo) =>
-    photo.recognized
-    && ["review", "context"].includes(photo.confidence)
-    && photo.confidence !== "excluded"
-  );
-  if (unresolved.length) {
-    issues.push({
-      severity: "error",
-      title: `${unresolved.length} 张图片尚未可靠归集`,
-      detail: `${unresolved.slice(0, 3).map((photo) => photo.originalName).join("、")}${unresolved.length > 3 ? "等" : ""}。修正地点或排除后可继续。`
-    });
-  }
-  for (const photo of state.photos) {
-    names.set(photo.originalName, (names.get(photo.originalName) || 0) + 1);
-    if (photo.include && !photo.time) {
-      issues.push({
-        severity: "error",
-        title: `${photo.originalName} 缺少时间`,
-        detail: "填写水印拍摄时间后可继续自动填报。"
-      });
-    }
-    const ocrDate = dateFromOcr(photo.ocrText || "");
-    if (photo.include && ocrDate && ocrDate !== state.date) {
-      issues.push({
-        severity: "error",
-        title: `${photo.originalName} 日期不一致`,
-        detail: `图片水印为 ${ocrDate}，当前填报日期为 ${state.date}。`
-      });
-    }
-    if (photo.include && photo.routeKey && photo.time) {
-      const profile = state.routeProfiles[photo.routeKey];
-      const toMinutes = (value) => {
-        const [hour, minute] = String(value).split(":").map(Number);
-        return hour * 60 + minute;
-      };
-      const photoAt = toMinutes(photo.time);
-      const routeStart = toMinutes(profile.startTime);
-      const routeEnd = toMinutes(profile.endTime);
-      if (photoAt < routeStart - 30 || photoAt > routeEnd + 30) {
-        issues.push({
-          severity: "error",
-          title: `${photo.originalName} 时间超出记录时段`,
-          detail: `识别为 ${photo.time}，${ROUTES[photo.routeKey].code} 当前设置为 ${profile.startTime}-${profile.endTime}。`
-        });
-      }
-    }
-  }
-  for (const [name, count] of names) {
-    if (count > 1) {
-      issues.push({
-        severity: "error",
-        title: `文件名重复：${name}`,
-        detail: "附件来源映射要求同一批次文件名唯一。"
-      });
-    }
-  }
-
-  for (const draft of usable) {
-    const routeKey = routeKeyForDraft(draft);
-    if (!draft.vehicle.trim()) {
-      issues.push({
-        severity: "error",
-        title: `${ROUTES[routeKey].code} 缺少车辆`,
-        detail: "填写该线路执法车辆后可继续。"
-      });
-    }
-    if (!draft.officers.length) {
-      issues.push({
-        severity: "error",
-        title: `${ROUTES[routeKey].code} 缺少人员`,
-        detail: "至少选择一名巡查人员。"
-      });
-    }
-    if (draft.startTime >= draft.endTime) {
-      issues.push({
-        severity: "error",
-        title: `${ROUTES[routeKey].code} 时间范围无效`,
-        detail: "结束时间必须晚于开始时间。"
-      });
-    }
-    if (draft.readiness.reviewCount) {
-      issues.push({
-        severity: "error",
-        title: `${ROUTES[routeKey].code} 有 ${draft.readiness.reviewCount} 张歧义图片`,
-        detail: "上下文弱匹配仍需修正地点；拓扑自动确认图片不在此列。"
-      });
-    }
-  }
-  return issues;
-}
-
-async function blobToBase64(blob) {
+const icon = (name) => `<i data-lucide="${name}" aria-hidden="true"></i>`;
+const roadName = (id) => ROADS.find((r) => r.id === id)?.code || "自定义路线";
+const state = {
+  page: "overview",
+  tab: "patrol",
+  records: [],
+  selected: "",
+  history: [],
+  historyLoaded: false,
+  historyMeta: null,
+  search: "",
+  routeFilter: "all",
+  people: structuredClone(PERSONNEL),
+  status: null,
+  users: [],
+  busy: "",
+  message: "",
+  dialog: null,
+  issues: [],
+  preflight: null,
+  saveError: "",
+  lastSaved: "",
+  historyPage: 1,
+  eventReviewOnly: false,
+  photoViewer: null,
+};
+let database, saveTimer, messageTimer;
+function openDb() {
   return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
-    reader.onerror = () => reject(reader.error || new Error("附件读取失败"));
-    reader.readAsDataURL(blob);
+    const req = indexedDB.open("yunjiakou-workbench-v2", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("workspace");
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
   });
 }
-
-async function photoBlob(photo) {
-  if (photo.file instanceof Blob) return photo.file;
-  if (!photo.url) throw new Error(`缺少附件来源：${photo.originalName}`);
-  const response = await fetch(photo.url);
-  if (!response.ok) throw new Error(`无法读取附件：${photo.originalName}`);
-  return response.blob();
-}
-
-async function buildAttachmentSources(drafts, nonce) {
-  const included = drafts.flatMap((draft) => draft.readiness.included);
-  const unique = [...new Map(included.map((photo) => [photo.originalName, photo])).values()];
-  const sources = new Map();
-  for (let index = 0; index < unique.length; index += 1) {
-    if (isCancelled(nonce)) throw new Error("任务已停止");
-    const photo = unique[index];
-    state.workflowMessage = `正在准备附件 ${index + 1}/${unique.length}`;
-    state.workflow.preflight.detail = `附件 ${index + 1}/${unique.length}`;
-    render();
-    const blob = await photoBlob(photo);
-    const mimeType = blob.type === "image/png" ? "image/png" : "image/jpeg";
-    sources.set(photo.originalName, {
-      mimeType,
-      dataBase64: await blobToBase64(blob)
-    });
-  }
-  return sources;
-}
-
-async function waitForLogin(nonce) {
-  setStep("login", "active", "检查登录状态");
-  let status = await callDesktop("status");
-  state.desktopStatus = status;
-  if (status.authenticated && status.serviceReady) {
-    const synchronized = await synchronizeOfficialPersonnel();
-    setStep("login", "done", synchronized ? `会话可用 · ${synchronized} 人` : "会话可用");
-    return;
-  }
-
-  await callDesktop("openLogin");
-  setStep("login", "waiting", "等待人工登录");
-  state.workflowMessage = "请在官方窗口完成人工登录和滑块验证";
-  addActivity("官方登录窗口已打开，登录成功后将自动续跑");
-  for (let attempt = 0; attempt < 900; attempt += 1) {
-    if (isCancelled(nonce)) throw new Error("任务已停止");
-    await new Promise((resolve) => window.setTimeout(resolve, 1200));
-    status = await callDesktop("status");
-    state.desktopStatus = status;
-    if (status.authenticated && status.serviceReady) {
-      const synchronized = await synchronizeOfficialPersonnel();
-      setStep("login", "done", synchronized ? `登录成功 · ${synchronized} 人` : "登录成功");
-      addActivity("官方系统登录成功，自动流程已续跑", "success");
-      return;
-    }
-    if (attempt % 5 === 0) render();
-  }
-  const error = new Error("等待官方系统登录超时");
-  error.code = "LOGIN_TIMEOUT";
-  throw error;
-}
-
-async function synchronizeOfficialPersonnel() {
-  if (!officialMethod("personnel")) return 0;
-  try {
-    const result = await callDesktop("personnel", { oid: OFFICIAL_PROFILE.oid });
-    const synchronized = registerOfficialPersonnel(result.personnel);
-    state.personnelSynchronized = true;
-    if (synchronized) addActivity(`已同步 ${synchronized} 名大队执法人员`);
-    return synchronized;
-  } catch (error) {
-    addActivity(`人员名单同步失败：${error.message}`, "error");
-    return 0;
-  }
-}
-
-function resultIds(result) {
-  return {
-    scheduleIds: (result?.results?.schedules || []).map((item) => item.scheduleId).filter(Boolean),
-    recordIds: (result?.results?.records || []).map((item) => item.recordId).filter(Boolean),
-    journalIds: (result?.results?.journals || []).map((item) => item.checklogId).filter(Boolean)
-  };
-}
-
-function assertReadback(result, ids) {
-  const missing = result?.missing || {};
-  const missingIds = [
-    ...(missing.scheduleIds || []),
-    ...(missing.recordIds || []),
-    ...(missing.journalIds || [])
-  ];
-  if (missingIds.length) {
-    const error = new Error(`回读缺少 ${missingIds.length} 个写入对象`);
-    error.code = "READBACK_MISSING";
-    throw error;
-  }
-  const expected = ids.scheduleIds.length + ids.recordIds.length + ids.journalIds.length;
-  const actual = (result.schedules || []).length
-    + (result.records || []).length
-    + (result.journals || []).length;
-  if (actual < expected) {
-    const error = new Error(`回读数量不足：应为 ${expected}，实际 ${actual}`);
-    error.code = "READBACK_INCOMPLETE";
-    throw error;
-  }
-}
-
-function issueFromError(error) {
-  return {
-    severity: "error",
-    title: error?.code || "自动流程中止",
-    detail: error?.message || "发生未知错误。"
-  };
-}
-
-async function runAutomation({ previewOnly = false } = {}) {
-  if (state.running) return;
-  const nonce = ++state.runNonce;
-  state.running = true;
-  resetWorkflow();
-  state.submitResult = null;
-  state.readbackResult = null;
-  state.rollback = null;
-  state.rollbackResult = null;
-  state.dirtyAfterSubmit = false;
-  state.postSubmitVerified = false;
-  state.inspectorMode = "flow";
-  addActivity(previewOnly ? "开始重新识别" : "开始一键自动填报");
-  render();
-
-  try {
-    setStep("source", "active", "检查照片");
-    if (!state.photos.length) await loadDailyFolder({ silent: true });
-    if (!state.photos.length) throw new Error(`${state.date} 没有可用照片`);
-    setStep("source", "done", `${state.photos.length} 张`);
-    state.workflowPercent = 4;
-
-    await recognizePhotos({ force: previewOnly, nonce });
-    if (isCancelled(nonce)) throw new Error("任务已停止");
-
-    const drafts = draftsForCurrentPhotos();
-    state.issues = collectIssues(drafts);
-    if (state.issues.some((issue) => issue.severity === "error")) {
-      setStep("group", "error", "需修正识别结果");
-      state.workflowMessage = "识别结果存在冲突，未写入官方系统";
-      throw Object.assign(new Error("请先修正右侧列出的冲突"), { code: "REVIEW_REQUIRED", handled: true });
-    }
-
-    if (previewOnly || !hasDesktopBridge()) {
-      for (const key of ["login", "query", "preflight", "submit", "readback"]) {
-        state.workflow[key] = { status: "skipped", detail: "桌面版可用" };
-      }
-      state.workflowPercent = 100;
-      state.workflowMessage = hasDesktopBridge() ? "识别预览已更新" : "识别预览完成，自动提交需桌面版";
-      addActivity(state.workflowMessage, "success");
-      return;
-    }
-
-    await waitForLogin(nonce);
-    state.workflowPercent = 58;
-
-    setStep("query", "active", "查询排班、现场记录和日志");
-    state.workflowMessage = `正在查询 ${state.date} 已有登记`;
-    const existingDay = await callDesktop("queryDay", {
-      date: state.date,
-      oid: OFFICIAL_PROFILE.oid,
-      cateId: OFFICIAL_PROFILE.cateId
-    });
-    state.existingDay = existingDay;
-    setStep(
-      "query",
-      "done",
-      `${existingDay.counts?.schedules || 0}/${existingDay.counts?.records || 0}/${existingDay.counts?.journals || 0}`
-    );
-    state.workflowPercent = 66;
-
-    setStep("preflight", "active", "准备附件");
-    const currentDrafts = usableDrafts();
-    const attachmentSources = await buildAttachmentSources(currentDrafts, nonce);
-    const plan = buildOfficialSubmitPlan({
-      date: state.date,
-      drafts: currentDrafts,
-      weather: state.weather,
-      existingDay,
-      attachmentSources,
-      dryRun: true
-    });
-    state.workflowMessage = "正在执行只读写入预检";
-    const preflight = await callDesktop("submitPlan", plan);
-    state.preflight = preflight;
-    if (!preflight.ready || !preflight.confirmation?.confirmToken) {
-      state.issues = (preflight.conflicts || []).map((conflict) => ({
-        severity: "error",
-        title: `${conflict.kind || "数据"}冲突`,
-        detail: conflict.reason || "预检未通过。"
-      }));
-      setStep("preflight", "error", `${state.issues.length} 项冲突`);
-      const error = new Error("官方系统预检发现冲突，未执行写入");
-      error.code = "PREFLIGHT_CONFLICT";
-      error.handled = true;
-      throw error;
-    }
-    setStep("preflight", "done", "无冲突");
-    state.workflowPercent = 78;
-
-    setStep("submit", "active", "新增、更新或复用当天记录");
-    state.workflowMessage = "正在同步当天排班、现场记录和日志，请勿关闭应用";
-    const livePlan = {
-      ...plan,
-      dryRun: false,
-      confirmToken: preflight.confirmation.confirmToken
-    };
-    const submitted = await callDesktop("submitPlan", livePlan);
-    state.submitResult = submitted;
-    state.rollback = submitted.rollback || null;
-    setStep("submit", "done", "新增 / 更新 / 复用完成");
-    state.workflowPercent = 91;
-
-    setStep("readback", "active", "核对字段、附件与关联");
-    const ids = resultIds(submitted);
-    const readback = await callDesktop("readback", { date: state.date, ...ids });
-    assertReadback(readback, ids);
-    state.readbackResult = readback;
-    setStep("readback", "done", "校验一致");
-    state.workflowPercent = 100;
-    state.workflowMessage = "自动填报完成并通过回读校验";
-    state.selectedOutput = "readback";
-    addActivity("排班、现场记录和日志已同步并通过回读", "success");
-  } catch (error) {
-    if (error?.result?.rollback) state.rollback = error.result.rollback;
-    if (error?.result?.partialResults) {
-      state.submitResult = { results: error.result.partialResults };
-    }
-    if (isCancelled(nonce)) {
-      state.workflowMessage = "任务已停止";
-      addActivity("任务已由用户停止");
-    } else if (!error?.handled) {
-      state.issues = [issueFromError(error), ...state.issues];
-      const active = WORKFLOW_STEPS.find(([key]) => state.workflow[key].status === "active");
-      if (active) state.workflow[active[0]] = { status: "error", detail: error.message };
-      state.workflowMessage = error?.message || "自动流程中止";
-      addActivity(state.workflowMessage, "error");
-    } else {
-      addActivity(error.message, "error");
-    }
-  } finally {
-    if (!isCancelled(nonce)) {
-      state.running = false;
-      state.currentFile = "";
-      render();
-    }
-  }
-}
-
-function stopAutomation() {
-  if (!state.running) return;
-  state.runNonce += 1;
-  state.running = false;
-  state.currentFile = "";
-  state.workflowMessage = "正在停止，当前 OCR 完成后退出";
-  addActivity("已请求停止当前任务");
-  render();
-}
-
-async function rollbackSubmission() {
-  if (state.running || !state.rollback) return;
-  const confirmed = window.confirm("确认回滚本次自动填报产生的新增内容？系统会先校验线上数据未被他人修改。");
-  if (!confirmed) return;
-  state.running = true;
-  state.workflowMessage = "正在回滚本次写入";
-  addActivity("开始回滚本次写入");
-  render();
-  try {
-    const result = await callDesktop("rollback", {
-      rollbackToken: state.rollback.rollbackToken,
-      confirmToken: state.rollback.confirmToken
-    });
-    state.rollbackResult = result;
-    state.rollback = result.rollback || null;
-    if (!result.ok) {
-      const error = new Error(result.error?.message || "回滚未完成");
-      error.code = result.error?.code || "ROLLBACK_FAILED";
-      throw error;
-    }
-    state.submitResult = null;
-    state.readbackResult = null;
-    state.dirtyAfterSubmit = false;
-    state.postSubmitVerified = false;
-    state.workflowMessage = "本次写入已回滚并校验";
-    addActivity("本次写入已完成回滚", "success");
-  } catch (error) {
-    if (error?.result?.rollback) state.rollback = error.result.rollback;
-    state.issues = [issueFromError(error), ...state.issues];
-    state.workflowMessage = error.message;
-    addActivity(error.message, "error");
-  } finally {
-    state.running = false;
-    render();
-  }
-}
-
-async function loadDailyFolder({ silent = false } = {}) {
-  if (state.loadingFolder) return;
-  state.loadingFolder = true;
-  if (!silent) {
-    state.workflowMessage = `读取 ${state.date} 图片目录`;
-    render();
-  }
-  try {
-    const response = await fetch(`/api/daily?date=${encodeURIComponent(state.date)}`);
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.error || "无法读取每日图片目录");
-    releasePhotoUrls(state.photos);
-    resetAutomaticRouteTimes();
-    state.photos = (payload.files || []).map(({ name, url }, sourceIndex) => ({
-      url,
-      objectUrl: false,
-      sourceIndex,
-      ...unverifiedPhoto(name)
-    }));
-    state.selectedPhoto = state.photos[0]?.sourceIndex ?? null;
-    state.inspectorMode = "photo";
-    state.narrativeOverrides = {};
-    state.existingDay = null;
-    state.submitResult = null;
-    state.readbackResult = null;
-    state.rollback = null;
-    state.dirtyAfterSubmit = false;
-    state.postSubmitVerified = false;
-    state.workflow.source = {
-      status: state.photos.length ? "done" : "pending",
-      detail: state.photos.length ? `${state.photos.length} 张` : ""
-    };
-    if (!silent) {
-      state.workflowMessage = state.photos.length ? `已读取 ${state.photos.length} 张照片` : "目录中没有照片";
-      addActivity(`本地目录读取完成：${state.photos.length} 张`);
-    }
-  } catch (error) {
-    state.photos = [];
-    state.selectedPhoto = null;
-    state.inspectorMode = "flow";
-    state.issues = [issueFromError(error)];
-    if (!silent) state.workflowMessage = error.message;
-  } finally {
-    state.loadingFolder = false;
-    render();
-  }
-}
-
-async function synchronizeBusinessDate() {
-  try {
-    const response = await fetch("/api/today");
-    const payload = await response.json();
-    if (!response.ok || !/^\d{4}-\d{2}-\d{2}$/.test(payload.date)) return;
-    const firstSynchronization = !state.businessDate;
-    const dayChanged = Boolean(state.businessDate && state.businessDate !== payload.date);
-    state.businessDate = payload.date;
-    if (firstSynchronization || dayChanged) {
-      state.date = payload.date;
-      render();
-      await loadDailyFolder();
-    }
-  } catch {
-    // Keep the renderer-computed China date when the local date endpoint is unavailable.
-  }
-}
-
-async function refreshDesktopStatus() {
-  if (!hasDesktopBridge()) {
-    state.desktopStatus = null;
-    render();
-    return;
-  }
-  try {
-    state.desktopStatus = await callDesktop("status");
-    if (state.desktopStatus.authenticated && state.desktopStatus.serviceReady) {
-      if (
-        state.desktopStatus.username
-        && state.credentialUsers.includes(state.desktopStatus.username)
-      ) {
-        state.selectedCredentialUser = state.desktopStatus.username;
-        rememberCredentialUser(state.selectedCredentialUser);
-      }
-      await synchronizeOfficialPersonnel();
-    }
-  } catch (error) {
-    state.desktopStatus = { authenticated: false, serviceReady: false, error: issueFromError(error) };
-  }
-  render();
-}
-
-async function loadCredentialUsers() {
-  try {
-    const method = officialMethod("credentials");
-    if (!method) return;
-    const result = await method();
-    if (result?.ok && Array.isArray(result.users)) {
-      state.credentialUsers = result.users.map((u) => u.username).filter(Boolean);
-      if (
-        state.desktopStatus?.username
-        && state.credentialUsers.includes(state.desktopStatus.username)
-      ) {
-        state.selectedCredentialUser = state.desktopStatus.username;
-        rememberCredentialUser(state.selectedCredentialUser);
-      } else if (state.credentialUsers.length > 0 && !state.selectedCredentialUser) {
-        state.selectedCredentialUser = state.credentialUsers.includes(DEFAULT_CREDENTIAL_USER)
-          ? DEFAULT_CREDENTIAL_USER
-          : state.credentialUsers[0];
-      }
-    }
-  } catch {
-    // 非桌面版或无 credentials 方法时静默忽略
-  }
-}
-
-async function autoLogin() {
-  const username = String(state.selectedCredentialUser || "").trim();
-  const password = String(state.credentialPassword || "");
-  if (!username || !password || state.autoLoggingIn || state.running) return;
-  state.autoLoggingIn = true;
-  state.autoLoginError = "";
-  render();
-  try {
-    const result = await callDesktop("autoLogin", { username, password });
-    state.desktopStatus = result;
-    if (result.authenticated && result.serviceReady) {
-      state.selectedCredentialUser = result.username || username;
-      state.credentialUsers = [state.selectedCredentialUser, ...state.credentialUsers
-        .filter((item) => item !== state.selectedCredentialUser)];
-      rememberCredentialUser(username);
-      state.credentialPassword = "";
-      await synchronizeOfficialPersonnel();
-      const elapsed = Number(result.loginElapsedMs);
-      const timing = Number.isFinite(elapsed)
-        ? `（${(elapsed / 1000).toFixed(elapsed < 1000 ? 1 : 2)} 秒）`
-        : "";
-      addActivity(
-        `已自动登录为 ${result.username || state.selectedCredentialUser}${timing}`,
-        result.loginWithinTarget === false ? "warn" : "success"
-      );
-    } else {
-      state.autoLoginError = "登录未完全成功，请重试或手动登录";
-      addActivity(state.autoLoginError, "warn");
-    }
-  } catch (error) {
-    state.autoLoginError = error?.message || "自动登录失败";
-    state.desktopStatus = { authenticated: false, serviceReady: false, error: issueFromError(error) };
-    addActivity(state.autoLoginError, "error");
-  } finally {
-    state.autoLoggingIn = false;
-    render();
-  }
-}
-
-async function logout() {
-  if (state.autoLoggingIn || state.loggingOut || state.running) return;
-  const confirmed = window.confirm("确认退出官方系统登录？退出后需要重新登录才能使用自动填报功能。");
-  if (!confirmed) return;
-  state.loggingOut = true;
-  render();
-  try {
-    const result = await callDesktop("logout");
-    state.desktopStatus = result;
-    state.personnelSynchronized = false;
-    state.autoLoginError = "";
-    addActivity("已退出官方系统登录", "info");
-    showToast("已退出登录");
-    await refreshDesktopStatus();
-  } catch (error) {
-    state.autoLoginError = error?.message || "退出登录失败";
-    addActivity(state.autoLoginError, "error");
-  } finally {
-    state.loggingOut = false;
-    render();
-  }
-}
-
-function statusClass() {
-  if (!hasDesktopBridge()) return "browser";
-  if (state.desktopStatus?.authenticated && state.desktopStatus?.serviceReady) return "online";
-  return "offline";
-}
-
-function statusLabel() {
-  if (!hasDesktopBridge()) return "自动化服务未连接";
-  if (state.desktopStatus?.authenticated && state.desktopStatus?.serviceReady) {
-    return state.desktopStatus.username
-      ? `${state.desktopStatus.username} 已登录`
-      : "官方系统已登录（账号待确认）";
-  }
-  return "官方系统未登录";
-}
-
-function workflowIcon(status) {
-  if (status === "done") return icon("check", 14);
-  if (status === "active") return icon("loader-circle", 14, "spin");
-  if (status === "waiting") return icon("log-in", 14);
-  if (status === "error") return icon("x", 14);
-  return icon("circle", 12);
-}
-
-function renderWorkflow() {
-  return WORKFLOW_STEPS.map(([key, label], index) => {
-    const step = state.workflow[key];
-    return `<li class="step ${step.status}">
-      <span class="step-index">${workflowIcon(step.status)}</span>
-      <div>
-        <strong>${index + 1}. ${label}</strong>
-        <span>${escapeHtml(step.detail || (step.status === "pending" ? "等待" : ""))}</span>
-      </div>
-    </li>`;
-  }).join("");
-}
-
-function allPlaceOptions() {
-  const seen = new Set();
-  return ROUTE_KEYS.flatMap((routeKey) =>
-    ROUTES[routeKey].checkpoints.map(([place]) => ({ routeKey, place }))
-  ).filter(({ routeKey, place }) => {
-    const key = `${routeKey}|${place}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
+function dbRead() {
+  return new Promise((resolve, reject) => {
+    const r = database
+      .transaction("workspace")
+      .objectStore("workspace")
+      .get("records");
+    r.onsuccess = () => resolve(r.result || []);
+    r.onerror = () => reject(r.error);
   });
 }
-
-function photoPlaceOptions(photo) {
-  const selected = photo.routeKey && photo.place ? `${photo.routeKey}|${photo.place}` : "";
-  const options = allPlaceOptions();
-  if (
-    selected
-    && !options.some(({ routeKey, place }) => `${routeKey}|${place}` === selected)
-  ) {
-    options.unshift({ routeKey: photo.routeKey, place: photo.place });
-  }
-  return `<select class="field-control photo-place-select" data-photo-place="${photo.sourceIndex}" aria-label="修正图片地点">
-    <option value="" ${!photo.routeKey && photo.confidence !== "excluded" ? "selected" : ""}>待确认地点</option>
-    <option value="__exclude" ${photo.confidence === "excluded" ? "selected" : ""}>排除该图片</option>
-    ${options.map(({ routeKey, place }) =>
-      `<option value="${escapeHtml(`${routeKey}|${place}`)}" ${selected === `${routeKey}|${place}` ? "selected" : ""}>${escapeHtml(ROUTES[routeKey].code)} · ${escapeHtml(place)}</option>`
-    ).join("")}
-  </select>`;
-}
-
-function photoStatus(photo) {
-  const labels = {
-    high: "规则确认",
-    topology: "拓扑确认",
-    manual: "人工修正",
-    context: "上下文歧义",
-    excluded: "已排除",
-    review: "需修正",
-    pending: "待识别"
-  };
-  return `<span class="confidence ${photo.confidence || "pending"}">
-    ${photo.confidence === "high" || photo.confidence === "topology" || photo.confidence === "manual"
-      ? icon("check-circle-2", 14)
-      : photo.confidence === "excluded"
-        ? icon("x-circle", 14)
-        : icon("alert-circle", 14)}
-    ${labels[photo.confidence] || "待识别"}
-  </span>`;
-}
-
-function renderPhotos() {
-  if (!state.photos.length) {
-    return `<div class="empty-state photo-empty">
-      ${icon("images", 28)}
-      <strong>当日照片为空</strong>
-      <span>拖入当天全部照片，或从左侧读取日期目录。</span>
-    </div>`;
-  }
-  return `<div class="photo-grid">
-    ${state.photos.map((photo, index) => {
-      const selected = state.selectedPhoto === photo.sourceIndex;
-      const routeCode = photo.routeKey ? ROUTE_BADGES[photo.routeKey] : "未归集";
-      return `<button type="button" class="photo-tile ${selected ? "selected" : ""} ${photo.include ? "included" : "excluded"}" data-select-photo="${photo.sourceIndex}" aria-pressed="${selected}" aria-label="检查 ${escapeHtml(photo.originalName)}">
-        <span class="photo-media">
-          ${photo.url
-            ? `<img src="${escapeHtml(photo.url)}" alt="">`
-            : `<span class="thumbnail-placeholder">${icon("file-image", 22)}</span>`}
-          <span class="route-overlay">${escapeHtml(routeCode)}</span>
-          <span class="time-overlay">${escapeHtml(photo.time || "--:--")}</span>
-          ${photo.event ? `<span class="event-overlay ${escapeHtml(photo.event)}">${escapeHtml(PHOTO_EVENT_LABELS[photo.event] || photo.event)}</span>` : ""}
-        </span>
-        <span class="photo-tile-body">
-          <strong title="${escapeHtml(photo.originalName)}">${escapeHtml(photo.originalName)}</strong>
-          <span title="${escapeHtml(photo.proposedName || photo.originalName)}">${escapeHtml(photo.proposedName || photo.originalName)}</span>
-          <span class="tile-footer">
-            ${photoStatus(photo)}
-            <small>${photo.recognized ? `OCR ${Math.round(photo.ocrConfidence || 0)}%` : `第 ${index + 1} 张`}</small>
-          </span>
-        </span>
-      </button>`;
-    }).join("")}
-  </div>`;
-}
-
-function routeState(draft) {
-  if (!draft.readiness.included.length) return { className: "empty", label: "无图片" };
-  if (draft.readiness.reviewCount) return { className: "warning", label: `${draft.readiness.reviewCount} 张歧义` };
-  return { className: "ready", label: "可自动提交" };
-}
-
-function renderOfficerPicker(routeKey, selected) {
-  return `<div class="officer-picker" data-scroll-key="officers-${routeKey}" role="group" aria-label="${escapeHtml(ROUTES[routeKey].code)}巡查人员">
-    ${PERSONNEL.map((name) => {
-      const available = Boolean(OFFICIAL_PERSONNEL[name]?.personId);
-      const unavailableLabel = state.personnelSynchronized ? "未入系统" : "待同步";
-      return `<label class="officer-option ${available ? "" : "unavailable"}" ${available ? "" : `title="${unavailableLabel}"`}>
-      <input type="checkbox" data-route-officer="${routeKey}" value="${escapeHtml(name)}" ${selected.includes(name) ? "checked" : ""} ${available ? "" : "disabled"}>
-      <span>${escapeHtml(name)}</span>
-      ${available ? "" : `<small>${unavailableLabel}</small>`}
-    </label>`;
-    }).join("")}
-  </div>`;
-}
-
-function renderRoutes(drafts) {
-  return drafts.map((draft) => {
-    const routeKey = routeKeyForDraft(draft);
-    const profile = state.routeProfiles[routeKey];
-    const status = routeState(draft);
-    const times = draft.readiness.included.map((photo) => photo.time).filter(Boolean).sort();
-    return `<section class="route-editor ${draft.readiness.included.length ? "has-photos" : ""}">
-      <div class="route-heading">
-        <span class="route-code">${escapeHtml(ROUTE_BADGES[routeKey])}</span>
-        <div>
-          <h3>${escapeHtml(ROUTES[routeKey].label)}</h3>
-          <p>${draft.readiness.included.length} 张 · ${times.length ? `${times[0]}-${times.at(-1)}` : "无有效时间"}</p>
-        </div>
-        <span class="route-status ${status.className}">${escapeHtml(status.label)}</span>
-      </div>
-      <div class="route-fields">
-        <label class="vehicle-field">
-          <span>${icon("car-front", 13)}执法车辆</span>
-          <select class="field-control" data-route-field="vehicle" data-route="${routeKey}">
-            <option value="" ${profile.vehicle ? "" : "selected"}>请选择车辆</option>
-            ${PATROL_VEHICLES.map((vehicle) =>
-              `<option value="${escapeHtml(vehicle)}" ${profile.vehicle === vehicle ? "selected" : ""}>${escapeHtml(vehicle)}</option>`
-            ).join("")}
-          </select>
-        </label>
-        <div class="route-time-fields">
-          <label>
-            <span>开始</span>
-            <input class="field-control" data-route-field="startTime" data-route="${routeKey}" type="time" value="${escapeHtml(profile.startTime)}">
-          </label>
-          <label>
-            <span>结束</span>
-            <input class="field-control" data-route-field="endTime" data-route="${routeKey}" type="time" value="${escapeHtml(profile.endTime)}">
-          </label>
-        </div>
-        <div class="officer-field">
-          <span>${icon("users", 13)}巡查人员</span>
-          ${renderOfficerPicker(routeKey, profile.officers)}
-        </div>
-      </div>
-    </section>`;
-  }).join("");
-}
-
-function actionLabel(action) {
-  return {
-    create: "新增",
-    update: "禁止",
-    reuse: "完全一致复用",
-    conflict: "冲突",
-    upsert: "待预检",
-    done: "完成"
-  }[action] || action || "待定";
-}
-
-function renderResult() {
-  if (!state.submitResult && !state.preflight && !state.rollbackResult) {
-    return `<div class="empty-state compact-empty">${icon("list-checks", 22)}<strong>尚无提交结果</strong><span>预检后将逐项显示新增或完全一致复用。</span></div>`;
-  }
-  if (state.rollbackResult?.ok && !state.submitResult) {
-    return `<div class="result-banner rolled-back">${icon("undo-2", 18)}<div><strong>已回滚</strong><span>本次自动写入已撤销并完成校验。</span></div></div>`;
-  }
-  const source = state.submitResult?.results || state.preflight?.operations || {};
-  const groups = [
-    ["schedules", "排班"],
-    ["records", "现场记录"],
-    ["journals", "日志"]
-  ];
-  return `<div class="result-list">
-    ${groups.map(([key, label]) => {
-      const items = source[key] || [];
-      return `<div class="result-group">
-        <div><strong>${label}</strong><span>${items.length} 条</span></div>
-        ${items.map((item) => `<p>
-          <span>${escapeHtml(item.clientRef || label)}</span>
-          <b class="action-${escapeHtml(item.action === "update" ? "conflict" : item.action || "done")}">${escapeHtml(actionLabel(item.action || "done"))}</b>
-        </p>`).join("") || "<small>无操作</small>"}
-      </div>`;
-    }).join("")}
-    ${state.readbackResult ? `<div class="result-banner verified">${icon("shield-check", 18)}<div><strong>回读一致</strong><span>字段、附件及日志关联均已复核。</span></div></div>` : ""}
-    ${state.dirtyAfterSubmit ? `<div class="result-banner changed">${icon("refresh-cw", 18)}<div><strong>内容已修改</strong><span>再次运行将重新查重并新增、更新或复用当天记录。</span></div></div>` : ""}
-  </div>`;
-}
-
-function renderIssues() {
-  if (!state.issues.length) {
-    return `<div class="issue-clear">${icon("check-circle-2", 18)}<span>当前没有阻断项</span></div>`;
-  }
-  return `<div class="issue-list">${state.issues.map((issue) => `<div class="issue ${issue.severity}">
-    ${icon(issue.severity === "error" ? "alert-circle" : "circle", 17)}
-    <div><strong>${escapeHtml(issue.title)}</strong><span>${escapeHtml(issue.detail)}</span></div>
-  </div>`).join("")}</div>`;
-}
-
-function renderActivity() {
-  if (!state.activity.length) return `<div class="rail-empty">尚无运行记录。</div>`;
-  return `<ol class="activity-list">${state.activity.map((entry) => `<li class="${entry.level}">
-    <time>${escapeHtml(entry.time)}</time><span>${escapeHtml(entry.message)}</span>
-  </li>`).join("")}</ol>`;
-}
-
-function renderReadback() {
-  if (!state.readbackResult) {
-    return `<div class="empty-state compact-empty">${icon("shield-check", 22)}<strong>等待回读</strong><span>正式新增或复用后，系统将自动核验排班、现场记录、附件和日志关联。</span></div>`;
-  }
-  const groups = [
-    ["schedules", "排班"],
-    ["records", "现场记录"],
-    ["journals", "日志"]
-  ];
-  return `<div class="readback-panel">
-    <div class="result-banner verified">
-      ${icon("shield-check", 20)}
-      <div><strong>系统回读一致</strong><span>自动提交结果已从官方系统重新读取并核对。</span></div>
-    </div>
-    <dl class="readback-counts">
-      ${groups.map(([key, label]) => `<div><dt>${label}</dt><dd>${(state.readbackResult[key] || []).length}</dd></div>`).join("")}
-    </dl>
-    <div class="human-check ${state.postSubmitVerified ? "verified" : ""}">
-      <div>
-        ${icon(state.postSubmitVerified ? "square-check-big" : "clipboard-check", 20)}
-        <span><strong>${state.postSubmitVerified ? "人工核验已完成" : "提交后人工核验"}</strong><small>请抽查官方系统中的时间、人员、线路、附件和日志关联。</small></span>
-      </div>
-      <button id="mark-verified" class="${state.postSubmitVerified ? "secondary-button" : "primary-small"}">
-        ${icon(state.postSubmitVerified ? "rotate-ccw" : "check", 16)}
-        ${state.postSubmitVerified ? "取消标记" : "标记已核验"}
-      </button>
-    </div>
-    ${state.rollback ? `<button id="rollback-output" class="rollback-button" ${state.running ? "disabled" : ""}>${icon("undo-2", 16)}回滚本次新增内容</button>` : ""}
-  </div>`;
-}
-
-function renderOutput(outputs) {
-  const selectedDraft = outputs.drafts.find((draft) => routeKeyForDraft(draft) === state.selectedRoute)
-    || outputs.drafts[0];
-  const tabs = [
-    ["record", "现场记录", "file-text"],
-    ["journal", "日志", "clipboard-check"],
-    ["bulletin", "日报", "cloud-sun"],
-    ["submit", "提交结果", "list-checks"],
-    ["readback", "回读核验", "shield-check"]
-  ];
-  let content = "";
-  if (state.selectedOutput === "journal") {
-    content = outputs.journal.content || "没有可关联的线路记录。";
-  } else if (state.selectedOutput === "bulletin") {
-    content = outputs.bulletin;
-  } else if (state.selectedOutput === "record") {
-    content = selectedDraft.narrative;
-  }
-  const isTextOutput = ["record", "journal", "bulletin"].includes(state.selectedOutput);
-  return `<section class="content-panel">
-    <div class="content-tabs-wrap">
-      <div class="content-tabs" role="tablist" aria-label="生成与提交内容">
-        ${tabs.map(([key, label, iconName]) => `<button role="tab" data-output-tab="${key}" aria-selected="${state.selectedOutput === key}">${icon(iconName, 15)}${escapeHtml(label)}</button>`).join("")}
-      </div>
-      ${isTextOutput ? `<button class="icon-button" data-copy-output="${state.selectedOutput}" title="复制当前内容" aria-label="复制当前内容">${icon("copy", 16)}</button>` : ""}
-    </div>
-    ${state.selectedOutput === "record" ? `<div class="output-controls">
-      <label><span>现场记录线路</span><select id="output-route" class="field-control" aria-label="选择现场记录线路">
-        ${ROUTE_KEYS.map((routeKey) => `<option value="${routeKey}" ${state.selectedRoute === routeKey ? "selected" : ""}>${escapeHtml(ROUTES[routeKey].code)}</option>`).join("")}
-      </select></label>
-      <span>修改后重新运行会查重并新增、更新或复用当天记录。</span>
-    </div>` : ""}
-    ${isTextOutput
-      ? `<textarea id="generated-output" ${state.selectedOutput === "record" ? "" : "readonly"}>${escapeHtml(content)}</textarea>`
-      : state.selectedOutput === "submit"
-        ? `<div class="tab-body">${renderResult()}${state.rollback ? `<button id="rollback-output" class="rollback-button" ${state.running ? "disabled" : ""}>${icon("undo-2", 16)}回滚本次新增内容</button>` : ""}</div>`
-        : `<div class="tab-body">${renderReadback()}</div>`}
-  </section>`;
-}
-
-function selectedPhotoRecord() {
-  return photoBySourceIndex(state.selectedPhoto);
-}
-
-function renderPhotoInspector(photo) {
-  if (!photo) {
-    return `<div class="empty-state inspector-empty">
-      ${icon("file-image", 24)}
-      <strong>未选择图片</strong>
-      <span>在中央缩略图网格中点击一张图片进行核验。</span>
-    </div>`;
-  }
-  return `<div class="photo-inspector">
-    <div class="inspector-preview">
-      ${photo.url ? `<img src="${escapeHtml(photo.url)}" alt="">` : icon("file-image", 30)}
-      ${photo.url ? `<button class="icon-button preview-button" data-preview-photo="${photo.sourceIndex}" title="查看原图" aria-label="查看原图">${icon("eye", 17)}</button>` : ""}
-    </div>
-    <div class="inspector-title">
-      <div><strong title="${escapeHtml(photo.originalName)}">${escapeHtml(photo.originalName)}</strong><span>${photo.routeKey ? escapeHtml(ROUTES[photo.routeKey].label) : "尚未归集线路"}</span></div>
-      ${photoStatus(photo)}
-    </div>
-    <div class="inspector-fields">
-      <label>
-        <span>${icon("map-pin", 13)}线路与地点</span>
-        ${photoPlaceOptions(photo)}
-      </label>
-      <label>
-        <span>${icon("clock-3", 13)}水印时间</span>
-        <input class="field-control photo-time-input" data-photo-time="${photo.sourceIndex}" type="time" value="${escapeHtml(photo.time || "")}">
-      </label>
-      <label>
-        <span>${icon("alert-circle", 13)}巡查事项</span>
-        <select class="field-control photo-event-select" data-photo-event="${photo.sourceIndex}" aria-label="设置巡查事项">
-          ${PHOTO_EVENT_OPTIONS.map(([value, label]) => `<option value="${value}" ${photo.event === value ? "selected" : ""}>${escapeHtml(label)}</option>`).join("")}
-        </select>
-      </label>
-      <label>
-        <span>${icon("file-text", 13)}规范附件名</span>
-        <input class="field-control photo-name-input" data-photo-name="${photo.sourceIndex}" value="${escapeHtml(photo.proposedName || photo.originalName)}" spellcheck="false">
-      </label>
-    </div>
-    <div class="inspector-reason">
-      <strong>归集依据</strong>
-      <p>${escapeHtml(photo.reason || "等待 OCR 识别。")}</p>
-      ${photo.confidence === "topology" ? `<span>${icon("check-circle-2", 14)}拓扑状态已自动确认，无需人工确认</span>` : ""}
-    </div>
-    ${photo.ocrText
-      ? `<details class="ocr-evidence"><summary>${icon("chevron-down", 14)}查看 OCR 文字证据</summary><pre>${escapeHtml(photo.ocrText)}</pre></details>`
-      : `<div class="ocr-empty">${icon("scan-line", 15)}尚无 OCR 文字</div>`}
-    <button class="danger-button" data-remove-photo="${photo.sourceIndex}">${icon("trash-2", 16)}移除这张图片</button>
-  </div>`;
-}
-
-function renderFlowInspector() {
-  return `<div class="flow-inspector">
-    <div class="progress-summary">
-      <div><strong>${escapeHtml(state.workflowMessage)}</strong><span>${state.currentFile ? escapeHtml(state.currentFile) : "OCR → 查重 → 同步 → 回读"}</span></div>
-      <b>${state.workflowPercent}%</b>
-    </div>
-    <div class="progress-track" aria-label="自动流程进度"><span style="width:${Math.max(0, Math.min(100, state.workflowPercent))}%"></span></div>
-    <ol class="workflow-steps">${renderWorkflow()}</ol>
-    <section class="inspector-section">
-      <div class="inspector-section-heading"><strong>冲突与错误</strong><span>${state.issues.length ? `${state.issues.length} 项阻断` : "提交门禁通过"}</span></div>
-      ${renderIssues()}
-    </section>
-    <section class="inspector-section">
-      <div class="inspector-section-heading"><strong>最近运行</strong><span>当前会话</span></div>
-      ${renderActivity()}
-    </section>
-    ${state.rollback ? `<button id="rollback" class="rollback-button" ${state.running ? "disabled" : ""}>${icon("undo-2", 16)}回滚本次新增内容</button>` : ""}
-  </div>`;
-}
-
-function renderInspector() {
-  const photo = selectedPhotoRecord();
-  const mode = !photo && state.inspectorMode === "photo" ? "flow" : state.inspectorMode;
-  return `<aside class="inspector-panel" data-scroll-key="inspector-panel">
-    <div class="inspector-header">
-      <div>
-        <h2>${mode === "photo" ? "图片核验" : "自动流程"}</h2>
-        <span>${mode === "photo" ? "修正地点、时间和规范命名" : "查看步骤、冲突、回读与回滚"}</span>
-      </div>
-      <div class="inspector-switch" role="tablist" aria-label="检查器模式">
-        <button data-inspector-mode="photo" aria-selected="${mode === "photo"}" title="图片核验" aria-label="图片核验" ${photo ? "" : "disabled"}>${icon("image-plus", 16)}</button>
-        <button data-inspector-mode="flow" aria-selected="${mode === "flow"}" title="自动流程" aria-label="自动流程">${icon("list-checks", 16)}</button>
-      </div>
-    </div>
-    <div class="inspector-body">${mode === "photo" ? renderPhotoInspector(photo) : renderFlowInspector()}</div>
-  </aside>`;
-}
-
-function render() {
-  const scrollPositions = new Map(
-    [...document.querySelectorAll("[data-scroll-key]")].map((element) => [
-      element.dataset.scrollKey,
-      { top: element.scrollTop, left: element.scrollLeft }
-    ])
-  );
-  const outputs = generatedOutputs();
-  const includedCount = state.photos.filter((photo) => photo.include).length;
-  const routeCount = outputs.usable.length;
-  const desktop = hasDesktopBridge();
-
-  $("#app").innerHTML = `
-    <div class="app-shell">
-      <header class="app-header">
-        <div class="brand">
-          <img class="brand-mark" src="/icons/app-icon-512.png" alt="">
-          <div><strong>韵家口巡查工作台</strong><span>巡查登记与回读核验</span></div>
-        </div>
-        <div class="header-status">
-          ${desktop ? `
-          <div class="login-area">
-            <input id="credential-user" class="field-control credential-input" list="credential-users" value="${escapeHtml(state.selectedCredentialUser)}" placeholder="登录账号" autocomplete="username" ${state.autoLoggingIn || state.running ? "disabled" : ""} aria-label="登录账号">
-            <datalist id="credential-users">${state.credentialUsers.map((username) => `<option value="${escapeHtml(username)}"></option>`).join("")}</datalist>
-            <input id="credential-password" class="field-control credential-input credential-password" type="password" value="${escapeHtml(state.credentialPassword)}" placeholder="密码" autocomplete="current-password" ${state.autoLoggingIn || state.running ? "disabled" : ""} aria-label="登录密码">
-            ${state.desktopStatus?.authenticated ? `
-            <span class="session-state online" style="display:inline-flex;align-items:center;gap:6px;padding:5px 14px;border-radius:100px;font-size:13px;font-weight:500;white-space:nowrap">
-              <span class="session-dot"></span>${escapeHtml(statusLabel())}
-            </span>
-            <button id="logout-btn" class="icon-button logout-btn" title="退出官方系统登录" aria-label="退出官方系统登录" ${state.autoLoggingIn || state.loggingOut || state.running ? "disabled" : ""}>
-              ${icon(state.loggingOut ? "loader-circle" : "log-out", 16, state.loggingOut ? "spin" : "")}
-            </button>
-            ` : `
-            <button id="auto-login-btn" class="session-state ${statusClass()} auto-login-btn"
-                    ${state.autoLoggingIn || state.running ? "disabled" : ""}
-                    title="一键自动登录官方系统（自动过滑块）">
-              ${state.autoLoggingIn ? icon("loader-circle", 14, "spin") : `<span class="session-dot"></span>`}
-              ${state.autoLoggingIn ? "登录中..." : "一键登录"}
-            </button>
-            <button id="manual-login-btn" class="icon-button" title="打开登录页并填入当前人员帐密" aria-label="打开登录页并填入当前人员帐密">
-              ${icon("external-link", 15)}
-            </button>
-            `}
-          </div>
-          ` : `
-          <button id="session-status" class="session-state ${statusClass()}" title="${desktop ? "查看或打开官方系统登录窗口" : "本地自动化服务未连接"}">
-            <span class="session-dot"></span>
-            ${escapeHtml(statusLabel())}
-            ${desktop ? icon("external-link", 14) : ""}
-          </button>
-          `}
-          <span class="security-state">${icon("lock-keyhole", 14)}登录成功后保存账号</span>
-          ${state.autoLoginError ? `<span class="auto-login-error" title="${escapeHtml(state.autoLoginError)}">${icon("alert-circle", 14)}</span>` : ""}
-        </div>
-      </header>
-
-      <section class="action-strip">
-        <div class="action-context">
-          <span>${icon("calendar-days", 16)}${escapeHtml(toDisplayDate(state.date))}</span>
-          <span>${icon("images", 16)}${state.photos.length} 张照片</span>
-          <span>${icon("route", 16)}${routeCount} 条线路</span>
-          ${state.dirtyAfterSubmit ? `<b>${icon("refresh-cw", 14)}有修改，需重新查重</b>` : ""}
-        </div>
-        <div class="primary-action-wrap">
-          <button id="run-automation" class="primary-action" ${state.running ? "disabled" : ""}>
-            ${state.running ? icon("loader-circle", 21, "spin") : icon("scan-line", 21)}
-            <span><strong>识别并自动填报</strong><small>${desktop ? "OCR → 查重 → 同步 → 回读" : "浏览器可识别预览，自动提交需桌面服务"}</small></span>
-            ${icon("arrow-right", 19)}
-          </button>
-          ${state.running ? `<button id="stop-automation" class="stop-button">${icon("x", 16)}停止</button>` : ""}
-        </div>
-      </section>
-
-      ${!desktop ? `<div class="desktop-notice">
-        ${icon("alert-circle", 17)}
-        <span><strong>当前为识别预览模式。</strong> OCR、归集和内容生成可用；官方查重、新增、回读与回滚需桌面自动化服务。</span>
-      </div>` : ""}
-
-      <main class="workbench">
-        <aside class="task-sidebar" data-scroll-key="task-sidebar">
-          <section class="sidebar-section day-section">
-            <div class="panel-heading"><div><h2>今日任务</h2><span>日期、天气与路况</span></div>${icon("calendar-days", 18)}</div>
-            <label class="field-label">
-              <span>工作日期</span>
-              <input id="date" class="field-control" type="date" value="${escapeHtml(state.date)}">
-            </label>
-            <div class="day-field-grid">
-              <label class="field-label">
-                <span>天气</span>
-                <select id="weather" class="field-control">
-                  <option value="">待 OCR</option>
-                  ${WEATHER_OPTIONS.map((weather) => `<option value="${weather}" ${state.weather === weather ? "selected" : ""}>${weather}</option>`).join("")}
-                </select>
-              </label>
-              <label class="field-label">
-                <span>路况</span>
-                <select id="condition" class="field-control">
-                  <option value="畅通" ${state.confirmedCondition === "畅通" ? "selected" : ""}>畅通</option>
-                  <option value="待确认" ${state.confirmedCondition === "待确认" ? "selected" : ""}>待确认</option>
-                </select>
-              </label>
-            </div>
-            <div class="source-actions">
-              <button id="load-folder" class="secondary-button" ${state.loadingFolder || state.running ? "disabled" : ""}>${icon("folder-open", 16)}读取 ${escapeHtml(state.date.slice(2).replaceAll("-", ""))}</button>
-              <label class="secondary-button file-button">${icon("folder-open", 16)}选择目录<input id="folder-files" type="file" accept="image/jpeg,image/png" multiple webkitdirectory></label>
-            </div>
-          </section>
-
-          <section class="sidebar-section route-section">
-            <div class="panel-heading"><div><h2>三线路任务</h2><span>可同时巡查并分别登记</span></div>${icon("route", 18)}</div>
-            <div class="route-list">${renderRoutes(outputs.drafts)}</div>
-          </section>
-        </aside>
-
-        <div class="center-workspace">
-          <section class="photo-workspace">
-            <div class="workspace-heading">
-              <div><h1>照片工作区</h1><span>${state.photos.length} 张已载入 · ${includedCount} 张进入记录 · ${routeCount} 条线路</span></div>
-              <div class="section-actions">
-                <label class="secondary-button file-button">${icon("image-plus", 16)}添加图片<input id="image-files" type="file" accept="image/jpeg,image/png" multiple></label>
-                <button id="rescan" class="icon-button" title="重新识别全部图片" aria-label="重新识别全部图片" ${state.photos.length && !state.running ? "" : "disabled"}>${icon("refresh-cw", 17)}</button>
-              </div>
-            </div>
-            <label id="drop-zone" class="drop-zone ${state.photos.length ? "compact" : ""}" for="image-files">
-              ${icon("image-plus", 21)}
-              <span><strong>拖入当天全部巡查照片</strong><small>混合线路与并行车辆会按 OCR、时间和拓扑分别归集</small></span>
-            </label>
-            ${renderPhotos()}
-          </section>
-          ${renderOutput(outputs)}
-        </div>
-
-        ${renderInspector()}
-      </main>
-      ${state.toast ? `<div class="toast">${icon("check", 16)}${escapeHtml(state.toast)}</div>` : ""}
-      <div id="photo-dialog-root"></div>
-    </div>`;
-
-  createIcons({ icons: ICONS });
-  bind();
-  for (const element of document.querySelectorAll("[data-scroll-key]")) {
-    const position = scrollPositions.get(element.dataset.scrollKey);
-    if (!position) continue;
-    element.scrollTop = position.top;
-    element.scrollLeft = position.left;
-  }
-}
-
-function photoBySourceIndex(sourceIndex) {
-  return state.photos.find((photo) => photo.sourceIndex === sourceIndex)
-    || state.photos[Number(sourceIndex)];
-}
-
-function applyManualPlace(photo, value) {
-  if (value === "__exclude") {
-    Object.assign(photo, {
-      routeKey: "",
-      place: "通行或非管辖路段",
-      sequence: null,
-      confidence: "excluded",
-      include: false,
-      nameBase: photo.originalName.replace(/\.[^.]+$/, ""),
-      standardName: photo.originalName,
-      proposedName: photo.originalName,
-      reason: "已人工排除，不进入任何记录。",
-      manualOverride: true,
-      manualAssignment: true
-    });
-    return;
-  }
-  if (!value) {
-    Object.assign(photo, {
-      routeKey: "",
-      place: "待确认地点",
-      sequence: null,
-      confidence: "review",
-      include: false,
-      nameBase: photo.originalName.replace(/\.[^.]+$/, ""),
-      standardName: photo.originalName,
-      proposedName: photo.originalName,
-      reason: "等待人工选择地点。",
-      manualOverride: true,
-      manualAssignment: true
-    });
-    return;
-  }
-  const delimiter = value.indexOf("|");
-  const routeKey = value.slice(0, delimiter);
-  const place = value.slice(delimiter + 1);
-  Object.assign(photo, {
-    ...placeAssignment(routeKey, place),
-    confidence: "manual",
-    include: true,
-    reason: "地点已人工修正。",
-    shared: false,
-    manualOverride: true,
-    manualAssignment: true
-  });
-}
-
-function applyManualEvent(photo, event) {
-  const eventPlaces = {
-    accident: "事故处理点",
-    construction: "施工监管点",
-    overload: "治超点",
-    "facility-survey": "路域设施勘察"
-  };
-  const eventNames = {
-    accident: "事故现场",
-    construction: "施工监管",
-    overload: "治超",
-    "facility-survey": "路域设施勘察"
-  };
-  const place = eventPlaces[event];
-  const clearingEventPoint = !event && Object.values(eventPlaces).includes(photo.place);
-  if (event && photo.routeKey && ROUTES[photo.routeKey].checkpoints.some(([name]) => name === place)) {
-    Object.assign(photo, placeAssignment(photo.routeKey, place));
-    photo.confidence = "manual";
-    photo.include = true;
-    photo.manualAssignment = true;
-  }
-  photo.event = event;
-  photo.manualEvent = true;
-  photo.manualOverride = true;
-  if (event) {
-    photo.nameBase = eventNames[event];
-    photo.standardName = `${eventNames[event]}.jpg`;
-    photo.proposedName = photo.standardName;
-    photo.reason = `已人工标记为${PHOTO_EVENT_LABELS[event]}。`;
-  } else {
-    if (clearingEventPoint) {
-      photo.pointId = "";
-      photo.place = "待确认地点";
-      photo.semanticPoint = "";
-      photo.sequence = null;
-      photo.include = false;
-      photo.confidence = "review";
-      photo.manualAssignment = true;
-    }
-    photo.nameBase = clearingEventPoint
-      ? photo.originalName.replace(/\.[^.]+$/, "")
-      : photo.place || photo.originalName.replace(/\.[^.]+$/, "");
-    photo.standardName = `${photo.nameBase}.jpg`;
-    photo.proposedName = photo.standardName;
-    photo.reason = clearingEventPoint
-      ? "已清除专项事件，请重新选择常规巡查地点。"
-      : "已人工标记为常规巡查。";
-  }
-}
-
-function openPhotoDialog(photo) {
-  if (!photo?.url) return;
-  const root = $("#photo-dialog-root");
-  root.innerHTML = `<div class="photo-dialog" role="dialog" aria-modal="true" aria-label="查看巡查图片">
-    <button class="dialog-close" title="关闭" aria-label="关闭">${icon("x", 20)}</button>
-    <img src="${escapeHtml(photo.url)}" alt="${escapeHtml(photo.originalName)}">
-    <div><strong>${escapeHtml(photo.originalName)}</strong><span>${escapeHtml(photo.time || "时间未识别")} · ${escapeHtml(photo.place || "地点未识别")}</span></div>
-  </div>`;
-  createIcons({ icons: ICONS });
-  root.querySelector(".dialog-close").addEventListener("click", () => { root.innerHTML = ""; });
-  root.querySelector(".photo-dialog").addEventListener("click", (event) => {
-    if (event.target.classList.contains("photo-dialog")) root.innerHTML = "";
-  });
-}
-
-async function copyText(value, label) {
-  try {
-    await navigator.clipboard.writeText(value);
-    showToast(`${label}已复制`);
-  } catch {
-    const textarea = document.createElement("textarea");
-    textarea.value = value;
-    document.body.append(textarea);
-    textarea.select();
-    document.execCommand("copy");
-    textarea.remove();
-    showToast(`${label}已复制`);
-  }
-}
-
-function bind() {
-  $("#date")?.addEventListener("change", async (event) => {
-    if (!event.target.value || event.target.value === state.date) return;
-    state.runNonce += 1;
-    state.date = event.target.value;
-    releasePhotoUrls(state.photos);
-    resetAutomaticRouteTimes();
-    state.photos = [];
-    state.selectedPhoto = null;
-    state.inspectorMode = "flow";
-    state.narrativeOverrides = {};
-    state.existingDay = null;
-    state.submitResult = null;
-    state.readbackResult = null;
-    state.rollback = null;
-    state.dirtyAfterSubmit = false;
-    state.postSubmitVerified = false;
-    resetWorkflow();
-    render();
-    await loadDailyFolder();
-  });
-
-  $("#weather")?.addEventListener("change", (event) => {
-    state.weather = event.target.value;
-    markDirty();
-    render();
-  });
-  $("#condition")?.addEventListener("change", (event) => {
-    state.confirmedCondition = event.target.value;
-    state.narrativeOverrides = {};
-    markDirty();
-    render();
-  });
-
-  $("#run-automation")?.addEventListener("click", () => runAutomation());
-  $("#stop-automation")?.addEventListener("click", stopAutomation);
-  $("#rescan")?.addEventListener("click", () => runAutomation({ previewOnly: true }));
-  $("#load-folder")?.addEventListener("click", () => loadDailyFolder());
-  $("#rollback")?.addEventListener("click", rollbackSubmission);
-  $("#rollback-output")?.addEventListener("click", rollbackSubmission);
-  $("#mark-verified")?.addEventListener("click", () => {
-    state.postSubmitVerified = !state.postSubmitVerified;
-    addActivity(state.postSubmitVerified ? "已标记完成人工核验" : "已取消人工核验标记");
-    render();
-  });
-  $("#session-status")?.addEventListener("click", async () => {
-    if (hasDesktopBridge()) {
-      try {
-        state.desktopStatus = await callDesktop("openLogin");
-      } catch (error) {
-        state.issues = [issueFromError(error), ...state.issues];
-      }
-      render();
-    } else {
-      window.open(OFFICIAL_URL, "_blank", "noopener,noreferrer");
-    }
-  });
-
-  $("#credential-user")?.addEventListener("input", (event) => {
-    state.selectedCredentialUser = event.target.value;
-    rememberCredentialUser(state.selectedCredentialUser);
-  });
-  $("#credential-password")?.addEventListener("input", (event) => {
-    state.credentialPassword = event.target.value;
-  });
-
-  // 自动登录：一键登录按钮
-  $("#auto-login-btn")?.addEventListener("click", autoLogin);
-
-  // 跳转按钮打开独立登录页，按当前选择人员自动填密后等待滑块。
-  $("#manual-login-btn")?.addEventListener("click", async () => {
-    try {
-      await callDesktop("openLogin", {
-        username: state.selectedCredentialUser,
-        password: state.credentialPassword
+function persist() {
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction("workspace", "readwrite");
+    tx.objectStore("workspace").put(structuredClone(state.records), "records");
+    tx.oncomplete = () => {
+      state.saveError = "";
+      state.lastSaved = new Date().toLocaleTimeString("zh-CN", {
+        hour: "2-digit",
+        minute: "2-digit",
       });
-      showToast(`已填写 ${state.selectedCredentialUser}，请完成滑块`);
-    } catch (error) {
-      state.issues = [issueFromError(error), ...state.issues];
-    }
-    render();
-  });
-
-  // 退出登录按钮
-  $("#logout-btn")?.addEventListener("click", logout);
-
-  $("#folder-files")?.addEventListener("change", (event) => useFiles(event.target.files));
-  $("#image-files")?.addEventListener("change", (event) => useFiles(event.target.files));
-  const dropZone = $("#drop-zone");
-  dropZone?.addEventListener("dragover", (event) => {
-    event.preventDefault();
-    dropZone.classList.add("dragging");
-  });
-  dropZone?.addEventListener("dragleave", () => dropZone.classList.remove("dragging"));
-  dropZone?.addEventListener("drop", (event) => {
-    event.preventDefault();
-    dropZone.classList.remove("dragging");
-    useFiles(event.dataTransfer.files);
-  });
-
-  document.querySelectorAll("[data-select-photo]").forEach((button) => {
-    button.addEventListener("click", (event) => {
-      state.selectedPhoto = Number(event.currentTarget.dataset.selectPhoto);
-      state.inspectorMode = "photo";
-      render();
-    });
-  });
-  document.querySelectorAll("[data-inspector-mode]").forEach((button) => {
-    button.addEventListener("click", (event) => {
-      state.inspectorMode = event.currentTarget.dataset.inspectorMode;
-      render();
-    });
-  });
-
-  document.querySelectorAll("[data-route-field]").forEach((input) => {
-    input.addEventListener("change", (event) => {
-      const routeKey = event.target.dataset.route;
-      const field = event.target.dataset.routeField;
-      state.routeProfiles[routeKey][field] = event.target.value.trim();
-      if (field === "vehicle") {
-        state.routeProfiles[routeKey].officers = [
-          ...(DEFAULT_OFFICERS_BY_VEHICLE[state.routeProfiles[routeKey].vehicle] || [])
-        ];
-      }
-      if (field === "startTime" || field === "endTime") {
-        state.routeProfiles[routeKey].timeManual = true;
-      }
-      delete state.narrativeOverrides[routeKey];
-      markDirty();
-      render();
-    });
-  });
-  document.querySelectorAll("[data-route-officer]").forEach((input) => {
-    input.addEventListener("change", (event) => {
-      const routeKey = event.target.dataset.routeOfficer;
-      state.routeProfiles[routeKey].officers = [...document.querySelectorAll(`[data-route-officer="${routeKey}"]:checked`)]
-        .map((checkbox) => checkbox.value);
-      delete state.narrativeOverrides[routeKey];
-      markDirty();
-      render();
-    });
-  });
-
-  document.querySelectorAll("[data-photo-place]").forEach((select) => {
-    select.addEventListener("change", (event) => {
-      const photo = photoBySourceIndex(Number(event.target.dataset.photoPlace));
-      if (!photo) return;
-      const previousRoute = photo.routeKey;
-      applyManualPlace(photo, event.target.value);
-      state.photos = normalizedPhotos(state.photos);
-      synchronizeRouteTimes();
-      delete state.narrativeOverrides[previousRoute];
-      delete state.narrativeOverrides[photo.routeKey];
-      markDirty();
-      state.issues = collectIssues();
-      render();
-    });
-  });
-  document.querySelectorAll("[data-photo-time]").forEach((input) => {
-    input.addEventListener("change", (event) => {
-      const photo = photoBySourceIndex(Number(event.target.dataset.photoTime));
-      if (!photo) return;
-      photo.time = event.target.value;
-      photo.timeEstimated = false;
-      photo.manualTime = true;
-      synchronizeRouteTimes();
-      delete state.narrativeOverrides[photo.routeKey];
-      markDirty();
-      state.issues = collectIssues();
-      render();
-    });
-  });
-  document.querySelectorAll("[data-photo-event]").forEach((select) => {
-    select.addEventListener("change", (event) => {
-      const photo = photoBySourceIndex(Number(event.target.dataset.photoEvent));
-      if (!photo) return;
-      const previousRoute = photo.routeKey;
-      applyManualEvent(photo, event.target.value);
-      state.photos = normalizedPhotos(state.photos);
-      synchronizeRouteTimes();
-      delete state.narrativeOverrides[previousRoute];
-      delete state.narrativeOverrides[photo.routeKey];
-      markDirty();
-      state.issues = collectIssues();
-      render();
-    });
-  });
-  document.querySelectorAll("[data-photo-name]").forEach((input) => {
-    input.addEventListener("change", (event) => {
-      const photo = photoBySourceIndex(Number(event.target.dataset.photoName));
-      if (!photo) return;
-      const proposedName = event.target.value.trim() || photo.originalName;
-      photo.proposedName = proposedName;
-      photo.standardName = proposedName;
-      photo.nameBase = proposedName.replace(/\.[^.]+$/, "");
-      photo.manualOverride = true;
-      photo.manualName = true;
-      delete state.narrativeOverrides[photo.routeKey];
-      state.photos = normalizedPhotos(state.photos);
-      markDirty();
-      state.issues = collectIssues();
-      render();
-    });
-  });
-  document.querySelectorAll("[data-remove-photo]").forEach((button) => {
-    button.addEventListener("click", (event) => {
-      const sourceIndex = Number(event.currentTarget.dataset.removePhoto);
-      const photo = photoBySourceIndex(sourceIndex);
-      if (photo?.objectUrl && photo.url) URL.revokeObjectURL(photo.url);
-      state.photos = state.photos.filter((item) => item !== photo);
-      state.photos = normalizedPhotos(resolvePhotoAssignments(state.photos));
-      synchronizeRouteTimes();
-      if (state.selectedPhoto === sourceIndex) {
-        state.selectedPhoto = state.photos[0]?.sourceIndex ?? null;
-        if (state.selectedPhoto === null) state.inspectorMode = "flow";
-      }
-      state.narrativeOverrides = {};
-      markDirty();
-      state.issues = collectIssues();
-      render();
-    });
-  });
-  document.querySelectorAll("[data-preview-photo]").forEach((button) => {
-    button.addEventListener("click", (event) => {
-      openPhotoDialog(photoBySourceIndex(Number(event.currentTarget.dataset.previewPhoto)));
-    });
-  });
-
-  document.querySelectorAll("[data-output-tab]").forEach((button) => {
-    button.addEventListener("click", (event) => {
-      state.selectedOutput = event.currentTarget.dataset.outputTab;
-      render();
-    });
-  });
-  $("#output-route")?.addEventListener("change", (event) => {
-    state.selectedRoute = event.target.value;
-    render();
-  });
-  $("#generated-output")?.addEventListener("input", (event) => {
-    if (state.selectedOutput !== "record") return;
-    state.narrativeOverrides[state.selectedRoute] = event.target.value;
-    markDirty("", false);
-  });
-  document.querySelectorAll("[data-copy-output]").forEach((button) => {
-    button.addEventListener("click", () => {
-      const outputs = generatedOutputs();
-      const selectedDraft = outputs.drafts.find((draft) => routeKeyForDraft(draft) === state.selectedRoute)
-        || outputs.drafts[0];
-      const text = state.selectedOutput === "journal"
-        ? outputs.journal.content
-        : state.selectedOutput === "bulletin"
-          ? outputs.bulletin
-          : selectedDraft.narrative;
-      copyText(text, state.selectedOutput === "journal" ? "日志" : state.selectedOutput === "bulletin" ? "日报" : "现场记录");
-    });
+      document
+        .querySelector("#save-status")
+        ?.replaceChildren(
+          document.createTextNode(`已保存于本机 ${state.lastSaved}`),
+        );
+      resolve();
+    };
+    tx.onerror = () => {
+      state.saveError = "本机保存失败，请立即导出备份";
+      reject(tx.error);
+    };
   });
 }
-
-render();
-synchronizeBusinessDate();
-window.addEventListener("focus", () => synchronizeBusinessDate());
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) synchronizeBusinessDate();
+function dirty() {
+  const p = current();
+  if (p) {
+    p.updatedAt = new Date().toISOString();
+    if (p.status === "ready") p.status = "draft";
+  }
+  state.preflight = null;
+  state.issues = [];
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(
+    () => persist().catch((e) => notify(`保存失败 ${e.message}`)),
+    250,
+  );
+}
+const current = () => state.records.find((p) => p.id === state.selected);
+function notify(text) {
+  state.message = text;
+  clearTimeout(messageTimer);
+  render();
+  messageTimer = setTimeout(() => {
+    state.message = "";
+    render();
+  }, 4500);
+}
+const labels = {
+  overview: "今日工作台",
+  schedule: "勤务排班",
+  patrol: "巡查与打卡",
+  journal: "巡查日志",
+  records: "记录档案",
+  personnel: "大队人员",
+};
+async function official(name, payload) {
+  const aliases = {
+    status: "officialStatus",
+    autoLogin: "officialAutoLogin",
+    credentials: "officialCredentials",
+    personnel: "officialPersonnel",
+    queryDay: "officialQueryDay",
+    submitPlan: "officialSubmitPlan",
+    readback: "officialReadback",
+    history: "officialHistory",
+    openLogin: "officialOpenLogin",
+  };
+  let r;
+  if (window.dutyDesktop?.[aliases[name]])
+    r = await window.dutyDesktop[aliases[name]](payload);
+  else {
+    const get = ["status", "credentials"].includes(name);
+    const response = await fetch(
+      `/api/official/${{ autoLogin: "auto-login", queryDay: "query-day", submitPlan: "submit-plan", openLogin: "open-login" }[name] || name}`,
+      {
+        method: get ? "GET" : "POST",
+        headers: get ? {} : { "content-type": "application/json" },
+        ...(get ? {} : { body: JSON.stringify(payload || {}) }),
+      },
+    );
+    if (!response.ok) throw new Error(`本地服务返回 ${response.status}`);
+    r = await response.json();
+  }
+  if (!r?.ok) {
+    const error = new Error(r?.error?.message || "官方系统未返回成功结果");
+    error.result = r;
+    throw error;
+  }
+  return r;
+}
+async function run(label, fn) {
+  if (state.busy) return;
+  state.busy = label;
+  render();
+  try {
+    await fn();
+  } catch (e) {
+    notify(e.message || String(e));
+  } finally {
+    state.busy = "";
+    render();
+  }
+}
+function selectRecord(id, tab = "patrol") {
+  state.selected = id;
+  state.page = "patrol";
+  state.tab = tab;
+  state.preflight = null;
+  state.issues = [];
+}
+function newPatrol() {
+  const p = createPatrol();
+  p.vehicle = preferredVehicle();
+  syncScheduler(p,state.status,state.people);
+  state.records.unshift(p);
+  selectRecord(p.id);
+  dirty();
+  render();
+}
+function preferredVehicle() {
+  try { const saved=localStorage.getItem('patrol-vehicle');if(PATROL_VEHICLES.includes(saved))return saved; } catch {}
+  return state.records.find(p=>PATROL_VEHICLES.includes(p.vehicle))?.vehicle || PATROL_VEHICLES[0];
+}
+function field(label, key, value, type = "text", extra = "") {
+  return `<label class="field"><span>${label}</span><input type="${type}" data-field="${key}" value="${escape(value)}" ${extra}></label>`;
+}
+function select(label, key, value, items) {
+  return `<label class="field"><span>${label}</span><select data-field="${key}">${items
+    .map((x) => {
+      const [v, t] = Array.isArray(x) ? x : [x, x];
+      return `<option value="${escape(v)}" ${v === value ? "selected" : ""}>${escape(t)}</option>`;
+    })
+    .join("")}</select></label>`;
+}
+function area(label, key, value, placeholder = "", cls = "") {
+  return `<label class="field ${cls}"><span>${label}</span><textarea data-field="${key}" placeholder="${escape(placeholder)}">${escape(value)}</textarea></label>`;
+}
+function button(text, action, cls = "secondary", symbol = "") {
+  return `<button class="${cls}" data-action="${action}" ${state.busy ? "disabled" : ""}>${symbol ? icon(symbol) : ""}${text}</button>`;
+}
+function badges(p) {
+  return `<span class="tag ${p.status === "submitted" ? "green" : ["submitting","submission-failed"].includes(p.status) ? "amber" : "muted"}">${{ draft: "本机草稿", ready: "待提交", submitted: "官网已提交", submitting: "提交中断 · 待核对", "submission-failed": "提交未完成" }[p.status] || "草稿"}</span>`;
+}
+function routeSequence(p) {
+  const routes=routeSegments(p.events||[]).map(segment=>segment.road).filter(Boolean);
+  return (routes.length?routes:[p.road]).map(roadName).join(" → ");
+}
+function recordList(records, empty = "暂无巡查记录") {
+  if (!records.length)
+    return `<div class="empty">${icon("route")}<h3>${empty}</h3><p>从一次巡查开始，打卡与沿途工作可以一起记录。</p>${button("新建巡查", "new", "primary", "plus")}</div>`;
+  return `<div class="record-list">${records.map((p) => `<button class="record-row" data-open="${p.id}"><span class="road-pill" style="--route:${ROADS.find((r) => r.id === p.road)?.color}">${escape(routeSequence(p))}</span><span class="record-main"><strong>${escape(p.title || ROADS.find((r) => r.id === p.road)?.name)}</strong><small>${escape(p.date)} · ${escape(p.start)}—${escape(p.end)} · ${escape(p.officers.join("、") || "人员待安排")}</small></span><span class="record-distance">${p.mileage !== "" ? escape(p.mileage) : "—"}<small> km</small></span>${badges(p)}${icon("arrow-up-right")}</button>`).join("")}</div>`;
+}
+function header() {
+  return `<header class="topbar"><div class="breadcrumb">韵家口大队 <span>/</span> ${labels[state.page]}</div><div class="header-tools"><span class="save-state" id="save-status">${state.saveError || (state.lastSaved ? `已保存于本机 ${state.lastSaved}` : "本机工作空间")}</span><button class="connection" data-action="login"><b class="status-dot ${state.status?.authenticated ? "online" : ""}"></b>${state.status?.authenticated ? escape(state.status.username || "官方已连接") : "连接官方系统"}${icon("chevron-down")}</button></div></header>`;
+}
+function sidebar() {
+  return `<aside class="sidebar"><a class="brand" href="#" data-action="home"><span class="brand-mark">${icon("route")}</span><span>巡查<span class="brand-light">工作台</span><small>YUNJIAKOU · HIGHWAY PATROL</small></span></a><div class="nav-label">工作空间</div><nav>${Object.entries(
+    labels,
+  )
+    .map(
+      ([id, text]) =>
+        `<button class="nav-item ${state.page === id ? "active" : ""}" data-page="${id}" title="${text}" aria-label="${text}">${icon({ overview: "layout-dashboard", schedule: "calendar-days", patrol: "route", journal: "notebook-pen", records: "archive", personnel: "users-round" }[id])}<span>${text}</span>${id === "records" ? `<small>${state.records.length}</small>` : ""}</button>`,
+    )
+    .join(
+      "",
+    )}</nav><div class="sidebar-bottom"><div class="station"><div class="station-icon">${icon("shield-check")}</div><strong>韵家口大队</strong><p>青海 · 西宁高速支队</p></div><button class="sidebar-export" data-action="backup">${icon("download")}导出本机备份</button><div class="version">WORKBENCH 02 <span>本机优先存储</span></div></div></aside>`;
+}
+function overview() {
+  const day = today(),
+    rows = state.records.filter((p) => p.date === day),
+    events = rows.flatMap((p) => p.events),
+    m = rows.reduce((s, p) => s + (Number(p.mileage) || 0), 0);
+  return `<section class="page-heading"><div><p class="eyebrow">DAILY OPERATIONS / ${day.replaceAll("-", ".")}</p><h1>今日巡查工作台</h1><p class="subtitle">巡查、现场工作与日志，在一个工作空间中完成。</p></div>${button("新建巡查", "new", "primary", "plus")}</section><section class="hero"><div class="hero-copy"><span class="hero-kicker"><b></b> HIGHWAY PATROL DESK</span><h2>今日任务与提交状态</h2><p>排班、照片与现场记录按实际巡查填写。<br>每天每条路线一条记录，提交后核对官网结果。</p><div class="hero-actions">${button("开始今日巡查", "new", "lime", "arrow-up-right")}<span>G6 京藏高速 / S101 西宁高速</span></div></div><div class="hero-art" aria-hidden="true"><svg viewBox="0 0 600 350" fill="none"><defs><pattern id="grid" width="30" height="30" patternUnits="userSpaceOnUse"><path d="M30 0H0V30" stroke="#ffffff" stroke-opacity=".035"/></pattern></defs><rect width="600" height="350" fill="url(#grid)"/><path d="M70 350Q200 200 270 200T580 10" stroke="#435746" stroke-width="62"/><path d="M70 350Q200 200 270 200T580 10" stroke="#142e26" stroke-width="58"/><path d="M70 350Q200 200 270 200T580 10" stroke="#afc66b" stroke-width="2" stroke-dasharray="9 12"/><path d="M-30 60Q180 20 255 210T520 340" stroke="#435746" stroke-width="42"/><path d="M-30 60Q180 20 255 210T520 340" stroke="#142e26" stroke-width="38"/><path d="M-30 60Q180 20 255 210T520 340" stroke="#afc66b" stroke-width="1.5" stroke-dasharray="8 10"/><circle cx="290" cy="200" r="35" fill="#c8dd95" fill-opacity=".08"/><circle cx="290" cy="200" r="22" fill="#c8dd95" fill-opacity=".12"/><circle cx="290" cy="200" r="8" fill="#d8eab3"/><circle cx="450" cy="112" r="5" fill="#d8eab3"/><circle cx="169" cy="97" r="5" fill="#d8eab3"/><text x="322" y="215" fill="#d8eab3" font-size="13">韵家口</text><text x="454" y="85" fill="#b4c7b8" font-size="11">G6</text><text x="110" y="70" fill="#b4c7b8" font-size="11">S101</text></svg><div class="map-caption">辖区路网 · 视觉示意 / 非实际地图</div></div></section><section class="metrics"><div><span>今日巡查</span><strong>${rows.length}<small>次</small></strong><p>${rows.filter(p=>p.status==='submitted').length} 次官网已提交 · ${rows.filter(p=>p.status!=='submitted').length} 次待完成</p></div><div><span>实际巡查里程</span><strong>${m.toLocaleString("zh-CN", { maximumFractionDigits: 2 })}<small>km</small></strong><p>按各路线已核对里程累计</p></div><div><span>沿途工作与打卡</span><strong>${events.length}<small>项</small></strong><p>${events.filter((e) => e.kind !== "日常巡查").length} 项专项工作</p></div><div><span>待核对事项</span><strong>${events.filter((e) => !acceptedEvent(e)).length}<small>项</small></strong><p>点位、内容与照片待处理项目</p></div></section><div class="dashboard-grid"><section class="panel"><div class="section-heading"><div><p class="eyebrow">PATROL ACTIVITY</p><h2>最近巡查</h2></div><button class="text-button" data-page="records">全部记录 ${icon("arrow-right")}</button></div>${recordList(state.records.slice(0, 4))}</section><section class="panel road-panel"><p class="eyebrow">JURISDICTION</p><h2>三条辖区路线</h2>${ROADS.map((r) => `<div class="road-card"><span style="background:${r.color}" class="route-line"></span><div><strong>${r.code}</strong><p>${r.name}</p><small>${r.from} — ${r.to}</small></div><button class="icon-button" title="新建${r.code}巡查" data-new-road="${r.id}">${icon("arrow-up-right")}</button></div>`).join("")}<p class="footnote">桩号与位置可按现场实际修正</p></section></div>`;
+}
+function patrolEditor() {
+  const p = current();
+  if (!p)
+    return `<div class="page-heading"><div><p class="eyebrow">PATROL WORKSPACE</p><h1>巡查与打卡</h1><p class="subtitle">选择已有巡查，或开始一项新任务。</p></div>${button("新建巡查", "new", "primary", "plus")}</div>${recordList(state.records)}`;
+  normalizePatrolRecord(p);
+  return `<div class="editor-heading"><div><p class="eyebrow">PATROL WORKSPACE / ${escape(p.date)}</p><h1>${escape(p.title || ROADS.find((r) => r.id === p.road).name)} ${badges(p)}</h1><p class="subtitle">${escape(p.start)}—${escape(p.end)} · ${escape(p.officers.join("、") || "人员待安排")} · ${p.events.length} 项现场记录</p></div><div class="actions">${button("导出记录", "export", "secondary", "download")}${button(p.status==='submitted'?'查看提交结果':['submitting','submission-failed'].includes(p.status)?'核对并恢复提交':'校验并预览', "validate", "primary", "check-check")}</div></div>${submissionNotice(p)}<div class="editor-tabs">${[
+    ["patrol", "巡查信息"],
+    ["checkpoints", "打卡与工作"],
+    ["journal", "日志与记录"],
+  ]
+    .map(
+      ([id, t], i) =>
+        `<button data-tab="${id}" class="${state.tab === id ? "selected" : ""}"><span>0${i + 1}</span>${t}${id === "checkpoints" ? `<b>${p.events.length}</b>` : ""}</button>`,
+    )
+    .join(
+      "",
+    )}</div><div class="editor-layout"><section>${state.tab === "patrol" ? patrolForm(p) : state.tab === "checkpoints" ? eventEditor(p) : journalEditor(p)}</section><aside class="editor-aside"><div class="panel compact"><p class="eyebrow">THIS PATROL</p><h3>本次巡查</h3><div class="distance-big">${p.mileage !== "" ? escape(p.mileage) : "—"}<span>km</span></div><p>${p.mileageSource==='historical-average'?'历史路巡均值预填 · 需核对':p.mileageSource==='historical-confirmed'?'历史路巡均值 · 已核对':'实际巡查里程 · 已核对'}</p><div class="summary-line"><span>辖区路线</span><b>${escape(routeSequence(p))}</b></div><div class="summary-line"><span>现场工作</span><b>${p.events.length} 项</b></div><div class="summary-line"><span>已采用事项</span><b>${p.events.filter((e) => acceptedEvent(e)).length} / ${p.events.length}</b></div><div class="summary-line"><span>照片附件</span><b>${p.events.reduce((s, e) => s + e.evidence.length, 0)} 张</b></div></div><div class="note-card">${icon("scan-line")}<h3>识别结果始终可修正</h3><p>路线、地点、桩号独立录入。证据冲突时保留待确认，避免将沿途工作强行归入固定打卡点。</p></div>${state.issues.length ? `<div class="issues"><h3>请完成 ${state.issues.length} 项核对</h3><ul>${state.issues.map((i) => `<li>${escape(i)}</li>`).join("")}</ul></div>` : ""}<button class="text-button danger" data-action="delete">${icon("trash-2")}删除本机草稿</button></aside></div>`;
+}
+function submissionNotice(p) {
+  const rows=p.officialResult?.results?.records||[];
+  if(p.status==='submitted')return `<section class="submission-notice success"><strong>官网已提交并回读核对</strong><p>${rows.map(r=>`${escape(r.readback?.roadNum||'')} · 记录 ${escape(r.readback?.recordNum||r.recordId)} · ${(r.attachments||[]).length} 张照片`).join('　/　')}</p><p>排班、现场记录及巡查日志已关联。本机保留原始照片与提交结果。</p></section>`;
+  if(!['submitting','submission-failed'].includes(p.status))return '';
+  return `<section class="submission-notice failure" role="alert"><strong>提交未完成，尚未归档为官网完成记录</strong><p>${escape(p.officialFailure?.error?.message||p.officialFailure?.message||'上次提交中断，需要核对官网已有内容。')}</p><p>原始照片和填写内容已保留。恢复前先预检，复用已有排班及记录，仅补传缺失项目。</p>${button('核对并恢复提交','validate','primary','refresh-cw')}</section>`;
+}
+function routeMileageFields(p) {
+  const routes=normalizePatrolMileage(p);
+  return `<div class="mileage-routes"><strong>实际巡查里程</strong><p>按各线路历史记录分别预填整数参考，逐条核对后填写本次实际里程。</p>${routes.map(id=>{const reference=HISTORICAL_MILEAGE_REFERENCE.routes[id],source=p.routeMileageSources[id]||"historical-average";return `<div class="route-mileage-row"><label class="field"><span>${escape(roadName(id))} · 本次公里数</span><input type="number" min="0" step="1" data-field="routeMileage.${id}" value="${escape(p.routeMileages[id])}"></label><small>历史均值 ${reference.meanKm} km · ${reference.sampleCount} 条独立记录</small><label class="mileage-review"><input type="checkbox" data-confirm-route-mileage="${id}" ${source==="historical-confirmed"?"checked":""} ${source==="manual"?"disabled":""}>${source==="manual"?"已手动填写":source==="historical-confirmed"?"已核对本次实际里程":"我已核对该线路的实际里程"}</label></div>`;}).join("")}<div class="route-mileage-total"><span>本次合计</span><strong>${escape(p.mileage)} km</strong></div></div>`;
+}
+function patrolForm(p) {
+  return `<div class="panel form-panel"><div class="section-heading"><div><p class="eyebrow">01 / BASIC INFORMATION</p><h2>巡查基本信息</h2></div><span class="tag muted">自由录入</span></div><div class="form-grid">${field("任务名称（选填）", "title", p.title, "text", 'placeholder="例如 雪后加巡与隐患排查"')}${field("巡查日期", "date", p.date, "date")}${select(
+    "辖区路线",
+    "road",
+    p.road,
+    ROADS.map((r) => [r.id, r.name]),
+  )}${field("行驶方向", "direction", p.direction)}${field("开始时间", "start", p.start, "time")}${field("结束时间", "end", p.end, "time")}${field("起点桩号", "from", p.from, "text", 'placeholder="K1766+600"')}${field("终点桩号", "to", p.to, "text", 'placeholder="K1800+500"')}</div>${routeMileageFields(p)}${select("巡查车辆（记住上次选择）", "vehicle", p.vehicle, [...(p.vehicle&&!PATROL_VEHICLES.includes(p.vehicle)?[[p.vehicle,`${p.vehicle}（原记录车辆）`]]:[]), ...PATROL_VEHICLES])}${field("排班人（当前登录人员）", "scheduler", p.scheduler, "text", "readonly")}${select("天气", "weather", p.weather, ["晴", "多云", "阴", "风", "雨", "雪"])}<fieldset class="officer-field"><legend>巡查人员</legend><div class="people-options">${state.people
+    .filter((x) => x.available !== false)
+    .map(
+      (a) =>
+        `<label class="person-chip ${p.officers.includes(a.name) ? "checked" : ""}"><input type="checkbox" data-officer="${a.name}" ${p.officers.includes(a.name) ? "checked" : ""}>${escape(a.name)}</label>`,
+    )
+    .join(
+      "",
+    )}</div></fieldset>${area("本次巡查重点", "focus", p.focus, "自由填写巡查计划和工作重点", "full")}</div><div class="form-footer"><span>${icon("hard-drive")}输入后自动保存于本机</span>${button("下一步 · 打卡与工作", "next-events", "primary", "arrow-right")}</div></div>`;
+}
+function eventEditor(p) {
+  return `<div class="panel form-panel"><div class="section-heading"><div><p class="eyebrow">02 / FIELD ACTIVITY</p><h2>打卡与沿途工作</h2></div><div class="actions">${button("更新识别建议", "refresh-recognition", "secondary", "refresh-cw")}${button("导入照片", "photos", "secondary", "image-plus")}${button("添加事项", "add-event", "primary", "plus")}</div></div><div class="activity-types">${TYPES.map((t, i) => `<button data-add-kind="${t}">${icon(["map-pin", "hard-hat", "truck", "shield-alert", "triangle-alert", "traffic-cone", "megaphone", "ellipsis"][i])}${t}</button>`).join("")}</div><input type="file" id="photo-input" accept="image/jpeg,image/png" multiple hidden><input type="file" id="folder-input" accept="image/jpeg,image/png" webkitdirectory multiple hidden><div class="photo-drop-zone">${icon("images")}<div><strong>把全天照片或整个文件夹拖到这里</strong><p>自动按照片时间串联整趟行程，结合三条路线、去返程与常态打卡点补全位置。</p></div>${button("选择文件夹", "photo-folder", "secondary")}</div>${p.events.length ? `<div class="recognition-overview"><div><strong>${p.events.filter(acceptedEvent).length} 项已采用</strong><span>${p.events.filter(e=>!acceptedEvent(e)).length} 项待处理</span></div><button class="text-button" data-action="toggle-review">${state.eventReviewOnly?"查看全部事项":"只看待处理"}</button></div><div class="route-segments">${routeSegments(p.events).map(segment=>`<div class="route-segment"><span class="tag ${segment.road?'green':'amber'}">${escape(segment.road?roadName(segment.road):'路线待识别')}</span><strong>${segment.start}—${segment.end}</strong><small>${segment.events.length} 项 · ${escape(segment.events[0].place||'地点待识别')}</small></div>`).join('')}</div><div class="timeline">${p.events.map((e, i) => !state.eventReviewOnly||!acceptedEvent(e)?eventCard(e, i, p):'').join("")}</div>` : `<div class="empty">${icon("map-pin-plus")}<h3>沿途发生的工作，都可以记下来</h3><p>添加打卡、施工监管、治超或自定义事项。也可以先导入现场照片。</p></div>`}<div class="form-footer"><span>按实际时间生成记录，支持任意地点和桩号</span>${button("下一步 · 日志与记录", "next-journal", "primary", "arrow-right")}</div></div>`;
+}
+function eventCard(e, i, p) {
+  return `<article class="event-card" data-event-id="${e.id}"><div class="event-top"><div class="event-index">${String(i + 1).padStart(2, "0")}</div><div><strong>${escape(e.kind)}</strong><span class="tag ${acceptedEvent(e) ? "green" : "amber"}">${e.confirmed ? "已人工确认" : e.recognition?.autoAccepted ? e.recognition?.trajectory?.inferred ? "轨迹推定 · 已采用" : "可靠识别 · 已采用" : "待处理"}</span></div><div class="spacer"></div><button class="icon-button" title="上移" data-move-event="${e.id}" ${i === 0 ? "disabled" : ""}>${icon("arrow-up")}</button><button class="icon-button danger" title="删除事项" data-remove-event="${e.id}">${icon("x")}</button></div><details class="event-details" ${acceptedEvent(e)?'':'open'}><summary><strong>${escape(e.time||'时间待识别')} · ${escape(e.place||'地点待识别')}</strong><span>${escape(roadName(e.road))} · ${escape(e.recognition?.issues?.length?e.recognition.issues.join('，'):e.recognition?.method||'手动录入')}</span><small>展开查看或修改</small></summary>${trajectoryDetails(e)}${candidateButtons(e)}<div class="form-grid event-fields">${select("工作类型", `event.${e.id}.kind`, e.kind, TYPES)}${field("发生时间", `event.${e.id}.time`, e.time, "time")}${select("实际所在路线", `event.${e.id}.road`, e.road, [["", "待确认"], ...ROADS.map((r) => [r.id, r.name])])}${select("标准打卡点（可选）", `event.${e.id}.point`, e.point, [["", "自定义地点"], ...POINTS.filter((a) => a.road === e.road).map((a) => [a.id, a.name])])}${field("实际地点", `event.${e.id}.place`, e.place, "text", 'placeholder="可输入任意地点"')}${field("实际桩号（选填）", `event.${e.id}.stake`, e.stake, "text", 'placeholder="K1772+300"')}${field("纬度（选填）", `event.${e.id}.lat`, e.lat, "number", 'step="any"')}${field("经度（选填）", `event.${e.id}.lng`, e.lng, "number", 'step="any"')}${area("现场工作内容", `event.${e.id}.text`, e.text, "填写检查对象、发现问题、现场情况与具体工作", "full")}${area("处置结果", `event.${e.id}.result`, e.result, "填写实际处置结果")}${area("后续跟进", `event.${e.id}.followUp`, e.followUp, "责任单位、整改期限、复查事项")}</div>${e.evidence.length ? `<div class="evidence-strip">${e.evidence.map((a,photoIndex) => `<div class="evidence"><button type="button" class="photo-thumb" data-open-photo="${photoViewerIndex(p,e.id,photoIndex)}" aria-label="放大查看 ${escape(a.name)}"><img src="data:${a.mimeType};base64,${a.dataBase64}" alt="${escape(a.name)}"></button><div><strong>${escape(a.name)}</strong><small>${escape(a.reason || "人工导入照片")}</small><details><summary>识别原文</summary><pre>${escape(a.ocrText || "暂无识别文字")}</pre></details></div></div>`).join("")}</div>` : ""}<div class="event-bottom"><label><input type="checkbox" data-confirm-event="${e.id}" ${e.confirmed ? "checked" : ""}>我已核对时间、路线、地点与工作内容</label><button class="text-button" data-event-photos="${e.id}">${icon("paperclip")}附加照片</button></div></details></article>`;
+}
+function trajectoryDetails(event) {
+  const trajectory=event.recognition?.trajectory;
+  if(!trajectory)return '';
+  const anchors=(trajectory.anchors||[]).map(a=>`${a.time} ${a.place}`).join(' → ');
+  const inferred=Boolean(trajectory.inferred);
+  return `<details class="trajectory-evidence"><summary>识别依据 · ${inferred?'整趟行程推定':'行程核对'}</summary><div><p class="trajectory-anchors">${escape(anchors)}</p><p>结合路线连接、去返程顺序与历史行驶时间核对。${trajectory.resolution==='连接路段范围'?'当前位置记录到连接路段范围。':inferred?'当前点位按整趟轨迹采用，可对照原图修改。':'可对照原图查看。'}</p>${!event.recognition.autoAccepted?`<p>可行点位 ${trajectory.alternatives.map(a=>escape(`${roadName(a.road)} · ${a.place}`)).join(' / ')}</p>`:''}</div></details>`;
+}
+function candidateButtons(event) {
+  if(acceptedEvent(event))return '';
+  const candidates=reviewCandidates(event);
+  if(!candidates.length)return '';
+  return `<div class="recognition-candidates"><p>对照照片选择正确地点，可同时确认本项</p><div class="actions">${candidates.map((candidate,index)=>`<button class="button secondary" data-review-candidate="${event.id}" data-candidate-index="${index}">${escape(candidate.place)} · ${escape(roadName(candidate.road))} ${icon('check')}</button>`).join('')}</div></div>`;
+}
+function journalEditor(p) {
+  const n = p.narrative || buildNarrative(p);
+  return `<div class="panel form-panel"><div class="section-heading"><div><p class="eyebrow">03 / JOURNAL & RECORD</p><h2>日志与巡查记录</h2></div>${button("重新生成正文", "generate", "secondary", "refresh-cw")}</div><p class="inline-note">根据已录入事项生成正文。你可以直接编辑全文，专项工作与处置结果会完整保留。</p>${[...new Set(p.events.map(e=>e.road).filter(Boolean))].map(road=>area(`${roadName(road)} · 官网现场记录正文`, `routeNarrative.${road}`, p.routeNarratives?.[road]??routeNarrative(p,road), "", "narrative-field")).join('')}<div class="journal-divider"><h3>巡查日志补充</h3><p>用于问题、处置与后续工作归档</p></div><div class="form-grid">${area("路面情况", "journal.roadCondition", p.journal.roadCondition??"无异常情况", "填写实际路面情况")}${area("路产情况", "journal.roadProductCondition", p.journal.roadProductCondition??"无异常情况", "填写实际路产及附属设施情况")}${area("建筑控制区情况", "journal.buildControlCondition", p.journal.buildControlCondition??"无异常情况", "填写实际检查情况")}${area("发现问题", "journal.problem", p.journal.problem, "按实际情况填写")}${area("已处置事项", "journal.disposed", p.journal.disposed, "按实际情况填写")}${area("待处置事项", "journal.pending", p.journal.pending, "需要后续跟进的问题")}${area("其他工作", "journal.other", p.journal.other, "其他需要记入日志的工作")}</div><div class="form-footer"><span>提交前会先校验并展示官方预检结果</span>${button("校验并预览", "validate", "primary", "check-check")}</div></div>`;
+}
+function schedule() {
+  return `<div class="page-heading"><div><p class="eyebrow">DUTY SCHEDULE</p><h1>勤务排班</h1><p class="subtitle">巡查任务中的日期、车辆、人员和时段组成勤务排班。</p></div>${button("新建排班", "new", "primary", "plus")}</div><section class="panel"><div class="section-heading"><h2>本机勤务安排</h2><span class="tag muted">${state.records.length} 项任务</span></div>${state.records.length ? `<div class="table-scroll"><table><thead><tr><th>日期 / 时段</th><th>辖区路线</th><th>巡查人员</th><th>车辆</th><th>排班人</th><th>状态</th><th></th></tr></thead><tbody>${state.records.map((p) => `<tr><td><strong>${p.date}</strong><small>${p.start}—${p.end}</small></td><td>${escape(routeSequence(p))}</td><td>${escape(p.officers.join("、") || "待安排")}</td><td>${escape(p.vehicle || "待安排")}</td><td>${escape(p.scheduler || "待安排")}</td><td>${badges(p)}</td><td><button class="text-button" data-open="${p.id}">编辑 ${icon("arrow-up-right")}</button></td></tr>`).join("")}</tbody></table></div>` : recordList([], "尚未安排巡查任务")}</section>`;
+}
+function journals() {
+  return `<div class="page-heading"><div><p class="eyebrow">PATROL JOURNALS</p><h1>巡查日志</h1><p class="subtitle">日志与现场记录始终关联同一次巡查。</p></div>${button("新建巡查", "new", "primary", "plus")}</div><div class="journal-grid">${state.records.map((p) => `<button class="journal-card" data-journal="${p.id}"><div class="journal-card-top">${icon("notebook-pen")}${badges(p)}</div><p class="eyebrow">${p.date}</p><h2>${escape(p.title || roadName(p.road) + " 巡查日志")}</h2><p class="journal-snippet">${escape((p.narrative || buildNarrative(p)).slice(0, 150))}</p><footer><span>${p.events.length} 项工作 · ${escape(p.officers.join("、") || "人员待安排")}</span>${icon("arrow-up-right")}</footer></button>`).join("") || `<div class="panel">${recordList([], "尚无巡查日志")}</div>`}</div>`;
+}
+function archives() {
+  const text = state.search.toLowerCase();
+  const local = state.records.filter(
+    (p) =>
+      JSON.stringify([p.title, p.date, p.officers, p.events.map((e) => e.text)])
+        .toLowerCase()
+        .includes(text) &&
+      (state.routeFilter === "all" || p.road === state.routeFilter || p.events.some(event => event.road === state.routeFilter)),
+  );
+  const history = state.history.filter(
+    (r) =>
+      JSON.stringify([
+        r.recordNum,
+        r.personNames,
+        r.checkStartTime,
+        r.roadNum,
+        r.describes,
+      ])
+        .toLowerCase()
+        .includes(text) &&
+      (state.routeFilter === "all" ||
+        (state.routeFilter === "west"
+          ? /西过境/.test(r.roadNum)
+          : state.routeFilter === "s101"
+            ? /S101/.test(r.roadNum)
+            : /G6/.test(r.roadNum) && !/西过境/.test(r.roadNum))),
+  );
+  const page = history.slice(
+    (state.historyPage - 1) * 25,
+    state.historyPage * 25,
+  );
+  return `<div class="page-heading"><div><p class="eyebrow">RECORD ARCHIVE</p><h1>记录与提交结果</h1><p class="subtitle">本机草稿与官方历史分开查看，历史完整保留，学习分析按录入账号排除李彩燕账号录入的记录。</p></div><div class="actions">${button("导入备份", "import", "secondary", "upload")}${button("读取官方历史", "history", "primary", "cloud-download")}</div></div><input type="file" id="import-input" accept="application/json" hidden><div class="archive-tools"><label class="search-box">${icon("search")}<input id="record-search" placeholder="搜索日期、人员、路线或工作内容" value="${escape(state.search)}"></label><select id="route-filter"><option value="all">全部路线</option>${ROADS.map((r) => `<option value="${r.id}" ${state.routeFilter === r.id ? "selected" : ""}>${r.code}</option>`).join("")}</select></div><section class="panel"><div class="section-heading"><h2>待提交与需恢复的记录</h2><span class="tag amber">${local.filter(p=>p.status!=='submitted').length} 条</span></div>${recordList(local.filter(p=>p.status!=='submitted'))}</section><section class="panel"><div class="section-heading"><h2>官网已提交的本机存档</h2><span class="tag green">${local.filter(p=>p.status==='submitted').length} 条</span></div>${recordList(local.filter(p=>p.status==='submitted'))}</section><section class="panel history-panel"><div class="section-heading"><div><p class="eyebrow">OFFICIAL HISTORY</p><h2>官方历史记录</h2></div><span class="tag muted">${state.historyLoaded ? `${history.length} 条` : "尚未读取"}</span></div>${state.historyLoaded ? `<p class="inline-note">读取 ${state.historyMeta?.total || 0} 条完整历史。学习分析排除李彩燕账号录入的 ${state.historyMeta?.excluded || 0} 条，参巡人员不影响历史浏览。此处为只读浏览。</p><div class="history-list">${page.map((r) => `<details class="history-row"><summary><span class="history-num">#${escape(r.recordNum)}</span><strong>${escape(r.roadNum)}</strong><span>${escape(r.checkStartTime?.slice(0, 16))}</span><span>${escape(r.personNames)}</span>${icon("chevron-down")}</summary><div class="history-body"><p>${escape(r.checkStartTime)} — ${escape(r.checkEndTime)}</p><pre>${escape(r.describes)}</pre></div></details>`).join("") || '<div class="empty"><p>没有匹配记录</p></div>'}</div><div class="pagination">${button("上一页", "history-prev", "secondary")}<span>第 ${state.historyPage} / ${Math.max(1, Math.ceil(history.length / 25))} 页</span>${button("下一页", "history-next", "secondary")}</div>` : `<div class="empty">${icon("cloud-download")}<h3>从官方系统读取历史</h3><p>登录后可检索完整巡查记录正文，不会修改正式记录。</p></div>`}</section>`;
+}
+function personnel() {
+  return `<div class="page-heading"><div><p class="eyebrow">BRIGADE PERSONNEL</p><h1>同行的人，一目了然。</h1><p class="subtitle">曹福泰已启用，杨富强已停用，历史记录保持原样。</p></div>${button("同步官方名单", "sync-people", "primary", "refresh-cw")}</div><div class="personnel-grid">${[...state.people, { name: "杨富强", available: false }].map((p, i) => `<article class="personnel-card"><div class="avatar ${p.available === false ? "inactive" : ""}">${escape(p.name.slice(-2))}</div><div><h3>${escape(p.name)}</h3><p>${p.available === false ? "已停用 · 无法参与新排班" : p.id ? "官方人员编号已核对" : "人员编号待同步"}</p></div><span class="tag ${p.available === false ? "muted" : "green"}">${p.available === false ? "不可用" : "可用"}</span></article>`).join("")}</div>`;
+}
+function photoViewerIndex(p,eventId,attachmentIndex){
+  let index=0;
+  for(const event of [...p.events].sort((a,b)=>a.time.localeCompare(b.time))){
+    for(let item=0;item<event.evidence.length;item++,index++)if(event.id===eventId&&item===attachmentIndex)return index;
+  }
+  return 0;
+}
+function photoViewer(){
+  const patrol=current();if(!patrol)return "";
+  const photos=[...patrol.events].sort((a,b)=>a.time.localeCompare(b.time)).flatMap(event=>event.evidence.map((attachment)=>({event,attachment})));
+  if(!photos.length)return "";
+  const index=Math.max(0,Math.min(state.photoViewer.index,photos.length-1)),item=photos[index];
+  state.photoViewer.index=index;
+  return `<div class="photo-viewer-backdrop" data-photo-backdrop><section class="photo-viewer" role="dialog" aria-modal="true" aria-label="照片复核"><header><div><strong>${escape(item.event.time||"时间待确认")} · ${escape(item.event.place||"地点待确认")}</strong><span>${escape(roadName(item.event.road))} · ${index+1} / ${photos.length} · ${escape(item.attachment.name)}</span></div><button class="photo-viewer-close" data-close-photo aria-label="关闭照片">×</button></header><div class="photo-viewer-stage"><img src="data:${item.attachment.mimeType};base64,${item.attachment.dataBase64}" alt="${escape(item.attachment.name)}" style="transform:scale(${state.photoViewer.zoom||1})"></div><footer><button data-photo-step="-1" ${index===0?"disabled":""}>上一张</button><button data-photo-zoom="out">缩小</button><button data-photo-zoom="fit">适应窗口</button><button data-photo-zoom="in">放大</button><button data-photo-step="1" ${index===photos.length-1?"disabled":""}>下一张</button></footer></section></div>`;
+}
+function submissionPreview(p) {
+  let plan;
+  try { plan=state.preflight?.plan||submissionPlan(p,state.people); }
+  catch(error) { return `<p class="inline-note">${escape(error.message)}</p>`; }
+  return plan.records.map(record=>`<section class="submission-preview-record"><h3>${escape(record.payload.roadNum)} · 现场记录</h3><pre class="preview-text">${escape(record.payload.describes)}</pre><p>照片附件 ${record.attachments.map(a=>escape(a.name)).join('、')}</p></section>`).join('')+plan.journals.map(({payload})=>`<section class="submission-preview-record"><h3>巡查日志</h3><dl><dt>路面情况</dt><dd>${escape(payload.roadCondition)}</dd><dt>路产情况</dt><dd>${escape(payload.roadProductCondition)}</dd><dt>建筑控制区情况</dt><dd>${escape(payload.buildControlCondition)}</dd><dt>发现问题</dt><dd>${escape(payload.checkProblem||'未填写')}</dd><dt>已处置事项</dt><dd>${escape(payload.disposed||'未填写')}</dd><dt>待处置事项</dt><dd>${escape(payload.stayDisposed||'未填写')}</dd></dl><pre class="preview-text">${escape(payload.other)}</pre></section>`).join('');
+}
+function modal() {
+  if(state.photoViewer)return photoViewer();
+  if (!state.dialog) return "";
+  if (state.dialog === "login")
+    return `<div class="modal-backdrop"><section class="modal" role="dialog" aria-modal="true" aria-label="官方系统登录"><div class="section-heading"><h2>连接官方系统</h2><button class="icon-button" data-action="close-dialog" aria-label="关闭">${icon("x")}</button></div><p class="subtitle">复用软件自身的自动登录与滑块处理方案。</p><form id="login-form"><label class="field"><span>账号</span><input name="username" autocomplete="username" list="saved-users" required value="${escape(state.users[0]?.username || "")}"><datalist id="saved-users">${state.users.map((u) => `<option value="${escape(u.username)}">`).join("")}</datalist></label><label class="field"><span>密码</span><input name="password" type="password" autocomplete="current-password" placeholder="已记住的账号可留空使用软件保存凭据"></label><div class="modal-actions">${button("打开官方窗口", "open-official", "secondary", "external-link")}<button class="primary" type="submit" ${state.busy ? "disabled" : ""}>${state.busy || "自动登录"}</button></div></form></section></div>`;
+  if (state.dialog === "preview") {
+    const p = current();
+    return `<div class="modal-backdrop"><section class="modal wide" role="dialog" aria-modal="true" aria-label="提交预览"><div class="section-heading"><div><p class="eyebrow">REVIEW BEFORE SUBMISSION</p><h2>核对本次巡查</h2></div><button class="icon-button" data-action="close-dialog" aria-label="关闭">${icon("x")}</button></div><div class="preview-summary"><span>${escape(routeSequence(p))}</span><span>${p.date} ${p.start}—${p.end}</span><strong>${p.mileage} km</strong></div>${submissionPreview(p)}${state.preflight ? `<div class="preflight"><h3>官方预检已通过</h3><p>将按每天每条路线一条现场记录提交，并关联同一排班和巡查日志。已有内容按官网预检结果复用，仅新增缺失项目。</p></div>` : '<p class="inline-note">下一步仅执行官方预检。通过后再次点击确认才会写入正式系统。</p>'}<div class="modal-actions">${button("返回修改", "close-dialog", "secondary")}${state.preflight ? button("确认提交至官方系统", "submit-live", "primary", "cloud-upload") : button("执行官方预检", "preflight", "primary", "scan-line")}</div></section></div>`;
+  }
+  return "";
+}
+function isLocked() {
+  return ["submitted", "submitting", "submission-failed"].includes(current()?.status);
+}
+function render() {
+  const scroll = document.querySelector(".content")?.scrollTop || 0;
+  root.innerHTML = `${sidebar()}<div class="workspace">${header()}<main class="content">${state.page === "overview" ? overview() : state.page === "schedule" ? schedule() : state.page === "patrol" ? patrolEditor() : state.page === "journal" ? journals() : state.page === "records" ? archives() : personnel()}<footer class="page-footer"><span>韵家口巡查工作台</span><span>记录真实工作 · 守护公路通行</span></footer></main></div>${modal()}${state.message ? `<div class="toast" role="status">${icon("info")}${escape(state.message)}</div>` : ""}${state.busy ? `<div class="busy-indicator" role="status"><span class="spinner"></span>${escape(state.busy)}</div>` : ""}`;
+  createIcons({ icons, attrs: { "stroke-width": 1.65 } });
+  const main = document.querySelector(".content");
+  if (main) main.scrollTop = scroll;
+  if (isLocked())
+    document
+      .querySelectorAll(
+        '.editor-layout section input, .editor-layout section select, .editor-layout section textarea, .editor-layout section [data-add-kind], .editor-layout section [data-remove-event], .editor-layout section [data-move-event], .editor-layout section [data-event-photos], .editor-layout section [data-review-candidate], .editor-layout section [data-action="generate"], .editor-layout section [data-action="add-event"], .editor-layout section [data-action="photos"], .editor-layout section [data-action="photo-folder"], .editor-layout section [data-action="refresh-recognition"]',
+      )
+      .forEach((el) => {
+        el.disabled = true;
+      });
+}
+function download(name, value) {
+  const blob = new Blob([JSON.stringify(value, null, 2)], {
+    type: "application/json",
+  });
+  const url = URL.createObjectURL(blob),
+    a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+async function readFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(",")[1]);
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(file);
+  });
+}
+let photoTarget = "";
+async function importPhotos(files) {
+  const initial=current();
+  if (!initial || isLocked()) return;
+  const attachTo=photoTarget;photoTarget='';
+  await run("正在识别全天照片", async () => {
+    const results=[],errors=[];
+    const hashes=new Set(state.records.flatMap(p=>p.events.flatMap(e=>e.evidence.map(a=>a.hash).filter(Boolean))));
+    let duplicates=0;
+    for (const [index,file] of files.entries()) {
+      const mimeType=file.type||(/\.png$/i.test(file.name)?'image/png':/\.jpe?g$/i.test(file.name)?'image/jpeg':'');
+      if(!/^image\/(jpeg|png)$/.test(mimeType)){errors.push(`${file.name} 格式不支持`);continue;}
+      if(file.size>5*1024*1024){errors.push(`${file.name} 超过 5MB，未导入`);continue;}
+      state.busy=`正在识别 ${index+1} / ${files.length} 张照片`;render();
+      const bytes=await file.arrayBuffer();
+      const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),v=>v.toString(16).padStart(2,'0')).join('');
+      if(hashes.has(hash)){duplicates++;continue;}hashes.add(hash);
+      let result={},ocrError='';
+      try{result=await recognizePatrolImage(file);}catch(e){ocrError=e.message;}
+      results.push({...result,name:file.name,ocrError,attachment:{id:uid(),hash,name:file.name,mimeType,dataBase64:await readFileBase64(file),ocrText:result.ocrText||'',geometry:result.geometry,timeEvidence:result.timeEvidence,sceneEvidence:result.sceneEvidence}});
+    }
+    const classified=classifyPhotoBatch(results);
+    const groups=new Map(),wasEmpty=initial.events.length===0;
+    for(const item of classified){
+      let patrol=initial;
+      if(!attachTo&&item.date&&item.date!==initial.date){
+        if(wasEmpty&&!groups.size){initial.date=item.date;}
+        else{patrol=groups.get(item.date);if(!patrol){patrol=createPatrol(item.date);patrol.vehicle=initial.vehicle;patrol.officers=[...initial.officers];patrol.scheduler=initial.scheduler;state.records.unshift(patrol);}}
+      }
+      groups.set(patrol.date,patrol);
+      const {source,...guess}=item;
+      const attachment={...source.attachment,date:item.date,reason:source.ocrError?`识别失败 ${source.ocrError}`:item.reason};
+      if(source.ocrError){guess.recognition.autoAccepted=false;guess.recognition.issues.push('照片识别失败，请填写');}
+      let event=patrol.events.find(e=>e.id===attachTo);
+      if(!event&&!attachTo&&item.time&&item.place)event=patrol.events.find(e=>!e.confirmed&&e.kind===item.kind&&(e.recognition?.autoAccepted||item.kind==='其他工作'&&item.recognition.timeSource&&e.recognition?.timeSource)&&e.time===item.time&&e.place===item.place&&e.road===item.road);
+      if(!event){event={...createEvent(patrol,item.kind),...guess,id:uid(),evidence:[]};patrol.events.push(event);}
+      event.evidence.push(attachment);
+    }
+    for(const patrol of new Set(groups.values())){
+      const timed=patrol.events.filter(e=>e.time).sort((a,b)=>a.time.localeCompare(b.time));
+      const summary=batchSummary(patrol.events);
+      if(!attachTo&&(patrol!==initial||wasEmpty)){
+        if(summary.start)patrol.start=summary.start;if(summary.end)patrol.end=summary.end;
+        const first=timed.find(e=>e.road)?.road;if(first){patrol.road=first;const road=ROADS.find(r=>r.id===first);patrol.from=road.from;patrol.to=road.to;}
+      }else if(!attachTo){if(summary.start&&summary.start<patrol.start)patrol.start=summary.start;if(summary.end&&summary.end>patrol.end)patrol.end=summary.end;}
+      patrol.events.sort((a,b)=>(a.time||'99:99').localeCompare(b.time||'99:99'));
+      normalizePatrolMileage(patrol);
+      patrol.recognitionSummary=summary;
+    }
+    state.tab='checkpoints';dirty();await persist();
+    const summary=batchSummary(classified);
+    notify(`已导入 ${classified.length} 张，已采用 ${summary.accepted} 张，待处理 ${summary.needsReview} 张${groups.size>1?`，按照片日期分为 ${groups.size} 份草稿`:''}${duplicates?`，跳过重复 ${duplicates} 张`:''}${errors.length?`。${errors.join('，')}`:''}`);
+  });
+}
+async function droppedFiles(transfer){
+  const files=[];
+  async function visit(entry){if(entry.isFile){files.push(await new Promise((resolve,reject)=>entry.file(resolve,reject)));}else if(entry.isDirectory){const reader=entry.createReader();for(;;){const batch=await new Promise((resolve,reject)=>reader.readEntries(resolve,reject));if(!batch.length)break;for(const child of batch)await visit(child);}}}
+  const entries=[...(transfer.items||[])].map(item=>item.webkitGetAsEntry?.()).filter(Boolean);
+  if(entries.length){for(const entry of entries)await visit(entry);}else files.push(...transfer.files);
+  return files;
+}
+root.addEventListener('dragover',event=>{if(event.dataTransfer?.types.includes('Files')){event.preventDefault();event.dataTransfer.dropEffect='copy';}});
+root.addEventListener('drop',async event=>{
+  event.preventDefault();if(state.busy||isLocked())return;
+  const files=await droppedFiles(event.dataTransfer);if(!files.length)return;
+  if(!current()||state.page!=='patrol')newPatrol();state.page='patrol';state.tab='checkpoints';photoTarget='';
+  await importPhotos(files);
 });
-window.setInterval(() => synchronizeBusinessDate(), 60_000);
-refreshDesktopStatus();
-loadCredentialUsers();
+async function syncPeople() {
+  const r = await official("personnel", {
+    oid: "009ee4f252643b7ea9a50e4ed47f0d23",
+  });
+  for (const item of r.personnel) {
+    const p = state.people.find((p) => p.name === item.name);
+    if (p) p.id = item.personId;
+  }
+  for(const patrol of state.records)syncScheduler(patrol,state.status,state.people);
+  await persist();
+  return r;
+}
+function updateField(key, value) {
+  const p = current();
+  if (!p || key === "scheduler") return;
+  if (["submitted", "submitting", "submission-failed"].includes(p.status)) {
+    notify("此记录已提交或正在核对，已锁定编辑以保持与官方一致");
+    return;
+  }
+  let target = p,
+    prop = key;
+  if (key.startsWith("event.")) {
+    const [, id, field] = key.split(".");
+    target = p.events.find((e) => e.id === id);
+    prop = field;
+  } else if (key.startsWith("routeNarrative.")) {
+    p.routeNarratives??={};
+    target=p.routeNarratives;
+    prop=key.slice("routeNarrative.".length);
+  } else if (key.startsWith("journal.")) {
+    target = p.journal;
+    prop = key.split(".")[1];
+  }
+  if (!target) return;
+  if(key.startsWith("routeMileage.")){
+    const routeId=key.slice("routeMileage.".length);
+    if(!p.routeMileages||typeof p.routeMileages!=="object")normalizePatrolMileage(p);
+    p.routeMileages[routeId]=value;
+    p.routeMileageSources[routeId]="manual";
+    normalizePatrolMileage(p);
+    dirty();
+    return;
+  }
+  target[prop] = value;
+  if(key==='mileage')p.mileageSource='manual';
+  if(key==='vehicle'&&PATROL_VEHICLES.includes(value)){try{localStorage.setItem('patrol-vehicle',value);}catch{}}
+  if (key === "road") {
+    const r = ROADS.find((r) => r.id === value);
+    p.from = r.from;
+    p.to = r.to;
+    if(p.routeMileageSources?.[value]!=="manual"){
+      if(!p.routeMileages)p.routeMileages={};
+      if(!p.routeMileageSources)p.routeMileageSources={};
+      p.routeMileages[value]=suggestedMileage(value);
+      p.routeMileageSources[value]="historical-average";
+    }
+    normalizePatrolMileage(p);
+  }
+  if (key.startsWith("event.")) {
+    target.confirmed = false;
+    target.manuallyEdited = true;
+    if(target.recognition)target.recognition={...target.recognition,autoAccepted:false,issues:['已手动修改，请核对本项']};
+    if (prop === "point") {
+      const point = POINTS.find((x) => x.id === value);
+      if (point) {
+        target.place = point.name;
+        target.road = point.road;
+        target.stake = point.stake;
+      }
+    }
+    if (
+      prop === "road" &&
+      POINTS.find((x) => x.id === target.point)?.road !== value
+    )
+      target.point = "";
+  }
+  dirty();
+}
+root.addEventListener("input", (e) => {
+  if (e.target.dataset.field) {
+    updateField(e.target.dataset.field, e.target.value);
+  }
+  if (e.target.id === "record-search") {
+    const pos = e.target.selectionStart;
+    state.search = e.target.value;
+    state.historyPage = 1;
+    render();
+    const input = document.querySelector("#record-search");
+    input.focus();
+    input.setSelectionRange(pos, pos);
+  }
+});
+root.addEventListener("change", (e) => {
+  if (e.target.dataset.field) {
+    updateField(e.target.dataset.field, e.target.value);
+    render();
+  }
+  if (e.target.dataset.confirmRouteMileage !== undefined) {
+    if(isLocked())return;
+    const p=current(),routeId=e.target.dataset.confirmRouteMileage;
+    p.routeMileageSources[routeId]=e.target.checked?'historical-confirmed':'historical-average';
+    normalizePatrolMileage(p);dirty();render();
+  }
+  if (e.target.dataset.officer) {
+    if (isLocked()) return;
+    const p = current(),
+      name = e.target.dataset.officer;
+    p.officers = e.target.checked
+      ? [...new Set([...p.officers, name])]
+      : p.officers.filter((n) => n !== name);
+    dirty();
+    render();
+  }
+  if (e.target.dataset.confirmEvent) {
+    if (isLocked()) return;
+    current().events.find(
+      (a) => a.id === e.target.dataset.confirmEvent,
+    ).confirmed = e.target.checked;
+    dirty();
+    render();
+  }
+  if (e.target.id === "route-filter") {
+    state.routeFilter = e.target.value;
+    state.historyPage = 1;
+    render();
+  }
+  if (e.target.id === "photo-input" || e.target.id === "folder-input") importPhotos([...e.target.files]);
+  if (e.target.id === "import-input") importBackup(e.target.files[0]);
+});
+async function importBackup(file) {
+  if (!file) return;
+  await run("正在导入本机备份", async () => {
+    const data = JSON.parse(await file.text());
+    if (
+      data.format !== "yunjiakou-workbench-v2" ||
+      !Array.isArray(data.records)
+    )
+      throw new Error("不是新版工作台备份");
+    for (const p of data.records) {
+      if (
+        !p.id ||
+        !Array.isArray(p.events) ||
+        !p.journal ||
+        !ROADS.some((r) => r.id === p.road) ||
+        !Array.isArray(p.officers)
+      )
+        throw new Error("备份数据结构不完整");
+    }
+    const merged = new Map(state.records.map((p) => [p.id, p]));
+    for (const p of data.records) {
+      if (!merged.has(p.id)) merged.set(p.id, p);
+    }
+    state.records = [...merged.values()];
+    await persist();
+    notify("已合并备份，现有同编号记录保持原样");
+  });
+}
+document.addEventListener("keydown",event=>{
+  if(!state.photoViewer)return;
+  if(event.key==="Escape"){state.photoViewer=null;render();event.preventDefault();return;}
+  if(event.key==="ArrowLeft"||event.key==="ArrowRight"){
+    const p=current(),total=p?.events.reduce((sum,item)=>sum+item.evidence.length,0)||0;
+    state.photoViewer.index=Math.max(0,Math.min(total-1,state.photoViewer.index+(event.key==="ArrowRight"?1:-1)));state.photoViewer.zoom=1;render();event.preventDefault();return;
+  }
+  if(event.key==="+"||event.key==="=")state.photoViewer.zoom=Math.min(4,(state.photoViewer.zoom||1)+.25);
+  else if(event.key==="-")state.photoViewer.zoom=Math.max(.5,(state.photoViewer.zoom||1)-.25);
+  else return;
+  render();event.preventDefault();
+});
+root.addEventListener("submit", (e) => {
+  if (e.target.id !== "login-form") return;
+  e.preventDefault();
+  const data = new FormData(e.target);
+  run("软件正在自动登录", async () => {
+    state.status = await official("autoLogin", {
+      username: data.get("username"),
+      password: data.get("password"),
+    });
+    if (!state.status.authenticated)
+      throw new Error("登录尚未完成，请查看软件官方窗口");
+    state.dialog = null;
+    await syncPeople();
+    notify("官方系统已连接");
+  });
+});
+root.addEventListener("click", async (e) => {
+  if (state.photoViewer && e.target.matches("[data-photo-backdrop]")) {
+    state.photoViewer=null;render();return;
+  }
+  const b = e.target.closest("button,a");
+  if (!b || b.disabled) return;
+  const d=b.dataset;
+  if (d.openPhoto !== undefined) {
+    state.photoViewer={index:Number(d.openPhoto),zoom:1};render();return;
+  }
+  if (d.closePhoto !== undefined || e.target.matches("[data-photo-backdrop]")) {
+    state.photoViewer=null;render();return;
+  }
+  if (d.photoStep) {
+    state.photoViewer.index+=Number(d.photoStep);state.photoViewer.zoom=1;render();return;
+  }
+  if (d.photoZoom) {
+    if(d.photoZoom==="fit")state.photoViewer.zoom=1;
+    else state.photoViewer.zoom=Math.max(.5,Math.min(4,(state.photoViewer.zoom||1)+(d.photoZoom==="in"?.25:-.25)));
+    render();return;
+  }
+  if (d.page) {
+    state.page = d.page;
+    if (d.page === "patrol" && !current() && state.records.length)
+      state.selected = state.records[0].id;
+    render();
+    return;
+  }
+  if (d.open) {
+    selectRecord(d.open);
+    render();
+    return;
+  }
+  if (d.journal) {
+    selectRecord(d.journal, "journal");
+    render();
+    return;
+  }
+  if (d.tab) {
+    state.tab = d.tab;
+    render();
+    return;
+  }
+  if (d.newRoad) {
+    newPatrol();
+    updateField("road", d.newRoad);
+    render();
+    return;
+  }
+  if (
+    isLocked() &&
+    (d.addKind ||
+      d.removeEvent ||
+      d.moveEvent ||
+      d.eventPhotos || d.reviewCandidate ||
+      ["add-event", "photos", "photo-folder", "refresh-recognition", "generate"].includes(d.action))
+  )
+    return;
+  if(d.reviewCandidate){
+    const event=current().events.find(item=>item.id===d.reviewCandidate);
+    const candidate=event&&reviewCandidates(event)[Number(d.candidateIndex)];
+    if(candidate){applyReviewCandidate(event,candidate);dirty();await persist();render();}
+    return;
+  }
+  if (d.addKind) {
+    current().events.push(createEvent(current(), d.addKind));
+    dirty();
+    render();
+    return;
+  }
+  if (d.removeEvent) {
+    if (!confirm("删除这项本机工作记录及其照片？")) return;
+    current().events = current().events.filter((x) => x.id !== d.removeEvent);
+    dirty();
+    render();
+    return;
+  }
+  if (d.moveEvent) {
+    const a = current().events,
+      i = a.findIndex((x) => x.id === d.moveEvent);
+    if (i > 0) [a[i - 1], a[i]] = [a[i], a[i - 1]];
+    dirty();
+    render();
+    return;
+  }
+  if (d.eventPhotos) {
+    photoTarget = d.eventPhotos;
+    document.querySelector("#photo-input").click();
+    return;
+  }
+  const p = current();
+  switch (d.action) {
+    case "home":
+      e.preventDefault();
+      state.page = "overview";
+      render();
+      break;
+    case "new":
+      newPatrol();
+      break;
+    case "next-events":
+      state.tab = "checkpoints";
+      render();
+      break;
+    case "next-journal":
+      state.tab = "journal";
+      render();
+      break;
+    case "add-event":
+      p.events.push(createEvent(p));
+      dirty();
+      render();
+      break;
+    case 'refresh-recognition': {
+      const count=refreshRecognition(p);dirty();await persist();
+      notify(`已更新 ${count} 项照片识别建议，已确认和手动修改的事项保持原样`);render();break;
+    }
+    case "toggle-review":
+      state.eventReviewOnly=!state.eventReviewOnly;render();break;
+    case "photo-folder":
+      photoTarget='';document.querySelector('#folder-input').click();break;
+    case "photos":
+      photoTarget = "";
+      document.querySelector("#photo-input").click();
+      break;
+    case "generate":
+      if (
+        p.narrative &&
+        !confirm("将以当前事项重新生成正文，替换你手动编辑的正文？")
+      )
+        return;
+      p.routeNarratives=Object.fromEntries([...new Set(p.events.map(e=>e.road).filter(Boolean))].map(road=>[road,routeNarrative(p,road)]));
+      p.narrative = buildNarrative(p);
+      dirty();
+      render();
+      break;
+    case "login":
+      state.dialog = "login";
+      render();
+      official("credentials")
+        .then((r) => {
+          state.users = r.users || [];
+          render();
+        })
+        .catch(() => {});
+      break;
+    case "close-dialog":
+      state.dialog = null;
+      render();
+      break;
+    case "open-official":
+      run("打开官方窗口", () => official("openLogin"));
+      break;
+    case "sync-people":
+      run("同步官方人员", async () => {
+        await syncPeople();
+        notify("人员信息已同步");
+      });
+      break;
+    case "history":
+      run("读取官方历史并排除李彩燕记录", async () => {
+        const r = await official("history");
+        state.history = r.records;
+        state.historyMeta = r;
+        state.historyLoaded = true;
+        state.historyPage = 1;
+      });
+      break;
+    case "history-prev":
+      state.historyPage = Math.max(1, state.historyPage - 1);
+      render();
+      break;
+    case "history-next":
+      state.historyPage = Math.min(
+        Math.max(1, Math.ceil(state.history.length / 25)),
+        state.historyPage + 1,
+      );
+      render();
+      break;
+    case "backup":
+      await persist();
+      download(`巡查工作台备份-${today()}.json`, {
+        format: "yunjiakou-workbench-v2",
+        exportedAt: new Date().toISOString(),
+        records: state.records,
+      });
+      break;
+    case "export":
+      download(`巡查记录-${p.date}.json`, {
+        format: "yunjiakou-workbench-v2",
+        exportedAt: new Date().toISOString(),
+        records: [p],
+        narrative: p.narrative || buildNarrative(p),
+      });
+      break;
+    case "import":
+      document.querySelector("#import-input").click();
+      break;
+    case "delete":
+      if (["submitted", "submitting", "submission-failed"].includes(p.status)) {
+        notify("已提交或待恢复记录保留在本机用于核对");
+        break;
+      }
+      if (!confirm("删除本机巡查草稿及其附件？此操作不会修改官方记录。"))
+        return;
+      state.records = state.records.filter((a) => a.id !== p.id);
+      state.selected = "";
+      await persist();
+      render();
+      break;
+    case "validate":
+      if (p.status === "submitted") {
+        notify("本次巡查已提交官网，可查看下方回读结果");
+        break;
+      }
+      state.issues = validatePatrol(p);
+      if (state.issues.length) {
+        notify(`有 ${state.issues.length} 项需要核对，请查看右侧提示`);
+      } else {
+        if(!['submitting','submission-failed'].includes(p.status))p.status = "ready";
+        state.dialog = "preview";
+        await persist();
+        render();
+      }
+      break;
+    case "preflight":
+      run("正在执行官方预检，不写入正式记录", async () => {
+        if (p.status === "submitted")
+          throw new Error("本次巡查已提交，禁止重复提交");
+        state.status=await official("status");
+        if(!state.status.authenticated)throw new Error("请先登录官方系统");
+        await syncPeople();
+        if(!["submitting","submission-failed"].includes(p.status))syncScheduler(p,state.status,state.people);
+        const plan=submissionPlan(p,state.people);
+        const result = await official("submitPlan", plan);
+        if (!result.ready || !result.confirmation?.confirmToken)
+          throw new Error(
+            "预检存在冲突，" + JSON.stringify(result.conflicts || []),
+          );
+        state.preflight = {
+          ...result,
+          plan,
+          confirmToken: result.confirmation.confirmToken,
+        };
+      });
+      break;
+    case "submit-live":
+      run("正式提交并回读核对", async () => {
+        if (!state.preflight?.confirmToken)
+          throw new Error("预检已失效，请重新预检");
+        const plan = {
+          ...state.preflight.plan,
+          dryRun: false,
+          confirmToken: state.preflight.confirmToken,
+        };
+        p.status = "submitting";
+        await persist();
+        try {
+          const result = verifySubmission(plan, await official("submitPlan", plan));
+          p.status = "submitted";
+          p.officialResult = result;
+          p.officialVerifiedAt=new Date().toISOString();
+          delete p.officialFailure;
+          await persist();
+          state.dialog = null;
+          state.preflight = null;
+          notify("已提交官方系统，回读核对通过，提交结果已保存在本机记录中");
+        } catch (error) {
+          p.status="submission-failed";
+          p.officialFailure = error.result || { message: error.message };
+          p.submissionAttempts??=[];
+          p.submissionAttempts.push({at:new Date().toISOString(),failure:p.officialFailure});
+          await persist();
+          state.dialog = null;
+          state.preflight = null;
+          throw new Error(
+            "提交未完成，原记录和照片已保留。点击“核对并恢复提交”会先核对官网已有内容，再补传缺失项。" +
+              error.message,
+          );
+        }
+      });
+      break;
+  }
+});
+async function boot() {
+  try {
+    database = await openDb();
+    state.records = await dbRead();
+  } catch (e) {
+    state.saveError = "本机数据库不可用，请检查磁盘与浏览器设置";
+    state.message = e.message;
+  }
+  render();
+  try {
+    state.status = await official("status");
+    if(state.status.authenticated)await syncPeople();
+  } catch {}
+  render();
+}
+window.addEventListener("beforeunload", (e) => {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    persist().catch(() => {});
+  }
+});
+boot();
