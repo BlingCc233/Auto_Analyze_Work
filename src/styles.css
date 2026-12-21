@@ -1,3 +1,7 @@
+.evidence-name-field { display: grid; gap: 5px; margin: 8px 0; }
+.evidence-name-field > span { color: #64705f; font-size: 11px; }
+.evidence-name-field input { width: min(230px, 100%); min-height: 34px; border: 1px solid #dce4d4; border-radius: 6px; padding: 6px 9px; background: #fff; }
+.evidence-name-field input:focus { outline: 2px solid #b6cb82; outline-offset: 1px; }
 .trajectory-evidence { margin: 18px 22px; border: 1px solid #e2e7dc; border-radius: 8px; background: #f7f9f3; font-size: 13px; line-height: 1.7; color: #56634f; }
 .trajectory-evidence > summary { padding: 11px 15px; cursor: pointer; font-weight: 500; }
 .trajectory-evidence > div { padding: 0 15px 12px; }

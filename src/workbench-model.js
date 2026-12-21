@@ -139,6 +139,13 @@ export function createPatrol(date = today()) {
     updatedAt: new Date().toISOString(),
   };
 }
+export function hasPatrolContent(p) {
+  if(p.status&&p.status!=="draft")return true;
+  if(p.officialResult||p.officialFailure||p.hasUserInput)return true;
+  if(p.title?.trim()||p.narrative?.trim()||p.events?.length||p.officers?.length)return true;
+  if(Object.values(p.routeNarratives||{}).some(value=>String(value||'').trim()))return true;
+  return Object.entries(p.journal||{}).some(([key,value])=>String(value||'').trim()&&!(['roadCondition','roadProductCondition','buildControlCondition'].includes(key)&&value==='无异常情况'));
+}
 export function createEvent(p, kind = "日常巡查") {
   return {
     id: uid(),
@@ -322,7 +329,6 @@ export function validatePatrol(p) {
     if (!e.place.trim()) issues.push(`${label}缺少地点`);
     if (e.stake && !parseStake(e.stake)) issues.push(`${label}桩号格式无效`);
     if (!e.confirmed && !e.recognition?.autoAccepted) issues.push(`${label}识别证据不足，请核对`);
-    if (!e.text.trim()) issues.push(`${label}缺少工作内容`);
     if (
       (e.lat && !Number.isFinite(Number(e.lat))) ||
       (e.lng && !Number.isFinite(Number(e.lng))) ||
@@ -343,7 +349,9 @@ const OID = "009ee4f252643b7ea9a50e4ed47f0d23";
 // Uploaded copies use location names. Original evidence names remain in local drafts.
 export function patrolAttachmentNames(files) {
   const prepared=files.map(({attachment,event})=>{
-    const base=String(event.place||event.kind||"现场照片").replace(/[<>:"/\\|?*\x00-\x1f]/g,"_").replace(/[. ]+$/g,"").slice(0,100)||"现场照片";
+    const requested=String(attachment.photoName||event.photoName||'').trim().replace(/\.(?:jpe?g|png)$/i,'');
+    const fallback=event.kind==='日常巡查'?event.place:(event.kind||event.place);
+    const base=String(requested||fallback||"现场照片").replace(/[<>:"/\\|?*\x00-\x1f]/g,"_").replace(/[. ]+$/g,"").slice(0,100)||"现场照片";
     const extension=attachment.mimeType==="image/png"?"png":"jpg";
     return {attachment,event,base,extension};
   });

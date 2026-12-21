@@ -35,11 +35,10 @@ export function routeNarrative(p,roadId){
   // lighting, ventilation or every roadside facility was inspected.
   if(p.condition==='畅通'&&event.kind==='日常巡查'&&!/入口|出口|西宁西方向/.test(place))line+='现场通行情况良好。';
   const text=customText(event);
-  if(event.kind&&event.kind!=='日常巡查')line+=`${event.kind}。`;
   if(text)line+=sentence(text);
   if(event.result)line+=sentence(`处置结果为${event.result}`);
   if(event.followUp)line+=sentence(`后续跟进事项为${event.followUp}`);
-  if(!(index===0&&roadId==='s101'&&/入口/.test(place)))lines.push(line);
+  if(!(index===0&&roadId==='s101'&&/入口/.test(place)&&!text&&!event.result&&!event.followUp))lines.push(line);
   if((roadId==='g6'&&place==='平安收费站')||(roadId==='s101'&&place==='互助东收费站')||(roadId==='west'&&place==='西宁西收费站')){
    if(events.slice(index+1).length){
     const range=ranges[roadId];

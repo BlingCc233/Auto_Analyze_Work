@@ -8,6 +8,7 @@ import {
   TYPES,
   today,
   uid,
+  hasPatrolContent,
   createPatrol,
   createEvent,
   segmentLength,
@@ -82,7 +83,7 @@ function dbRead() {
 function persist() {
   return new Promise((resolve, reject) => {
     const tx = database.transaction("workspace", "readwrite");
-    tx.objectStore("workspace").put(structuredClone(state.records), "records");
+    tx.objectStore("workspace").put(structuredClone(state.records.filter(hasPatrolContent)), "records");
     tx.oncomplete = () => {
       state.saveError = "";
       state.lastSaved = new Date().toLocaleTimeString("zh-CN", {
@@ -111,10 +112,7 @@ function dirty() {
   state.preflight = null;
   state.issues = [];
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(
-    () => persist().catch((e) => notify(`保存失败 ${e.message}`)),
-    250,
-  );
+  saveTimer = setTimeout(() => persist().catch(e=>notify(`保存失败 ${e.message}`)),250);
 }
 const current = () => state.records.find((p) => p.id === state.selected);
 function notify(text) {
@@ -190,12 +188,13 @@ function selectRecord(id, tab = "patrol") {
   state.issues = [];
 }
 function newPatrol() {
+  state.records=state.records.filter(item=>hasPatrolContent(item));
   const p = createPatrol();
+  p.hasUserInput=false;
   p.vehicle = preferredVehicle();
   syncScheduler(p,state.status,state.people);
   state.records.unshift(p);
   selectRecord(p.id);
-  dirty();
   render();
 }
 function preferredVehicle() {
@@ -301,7 +300,7 @@ function eventEditor(p) {
   return `<div class="panel form-panel"><div class="section-heading"><div><p class="eyebrow">02 / FIELD ACTIVITY</p><h2>打卡与沿途工作</h2></div><div class="actions">${button("更新识别建议", "refresh-recognition", "secondary", "refresh-cw")}${button("导入照片", "photos", "secondary", "image-plus")}${button("添加事项", "add-event", "primary", "plus")}</div></div><div class="activity-types">${TYPES.map((t, i) => `<button data-add-kind="${t}">${icon(["map-pin", "hard-hat", "truck", "shield-alert", "triangle-alert", "traffic-cone", "megaphone", "ellipsis"][i])}${t}</button>`).join("")}</div><input type="file" id="photo-input" accept="image/jpeg,image/png" multiple hidden><input type="file" id="folder-input" accept="image/jpeg,image/png" webkitdirectory multiple hidden><div class="photo-drop-zone">${icon("images")}<div><strong>把全天照片或整个文件夹拖到这里</strong><p>自动按照片时间串联整趟行程，结合三条路线、去返程与常态打卡点补全位置。</p></div>${button("选择文件夹", "photo-folder", "secondary")}</div>${p.events.length ? `<div class="recognition-overview"><div><strong>${p.events.filter(acceptedEvent).length} 项已采用</strong><span>${p.events.filter(e=>!acceptedEvent(e)).length} 项待处理</span></div><button class="text-button" data-action="toggle-review">${state.eventReviewOnly?"查看全部事项":"只看待处理"}</button></div><div class="route-segments">${routeSegments(p.events).map(segment=>`<div class="route-segment"><span class="tag ${segment.road?'green':'amber'}">${escape(segment.road?roadName(segment.road):'路线待识别')}</span><strong>${segment.start}—${segment.end}</strong><small>${segment.events.length} 项 · ${escape(segment.events[0].place||'地点待识别')}</small></div>`).join('')}</div><div class="timeline">${p.events.map((e, i) => !state.eventReviewOnly||!acceptedEvent(e)?eventCard(e, i, p):'').join("")}</div>` : `<div class="empty">${icon("map-pin-plus")}<h3>沿途发生的工作，都可以记下来</h3><p>添加打卡、施工监管、治超或自定义事项。也可以先导入现场照片。</p></div>`}<div class="form-footer"><span>按实际时间生成记录，支持任意地点和桩号</span>${button("下一步 · 日志与记录", "next-journal", "primary", "arrow-right")}</div></div>`;
 }
 function eventCard(e, i, p) {
-  return `<article class="event-card" data-event-id="${e.id}"><div class="event-top"><div class="event-index">${String(i + 1).padStart(2, "0")}</div><div><strong>${escape(e.kind)}</strong><span class="tag ${acceptedEvent(e) ? "green" : "amber"}">${e.confirmed ? "已人工确认" : e.recognition?.autoAccepted ? e.recognition?.trajectory?.inferred ? "轨迹推定 · 已采用" : "可靠识别 · 已采用" : "待处理"}</span></div><div class="spacer"></div><button class="icon-button" title="上移" data-move-event="${e.id}" ${i === 0 ? "disabled" : ""}>${icon("arrow-up")}</button><button class="icon-button danger" title="删除事项" data-remove-event="${e.id}">${icon("x")}</button></div><details class="event-details" ${acceptedEvent(e)?'':'open'}><summary><strong>${escape(e.time||'时间待识别')} · ${escape(e.place||'地点待识别')}</strong><span>${escape(roadName(e.road))} · ${escape(e.recognition?.issues?.length?e.recognition.issues.join('，'):e.recognition?.method||'手动录入')}</span><small>展开查看或修改</small></summary>${trajectoryDetails(e)}${candidateButtons(e)}<div class="form-grid event-fields">${select("工作类型", `event.${e.id}.kind`, e.kind, TYPES)}${field("发生时间", `event.${e.id}.time`, e.time, "time")}${select("实际所在路线", `event.${e.id}.road`, e.road, [["", "待确认"], ...ROADS.map((r) => [r.id, r.name])])}${select("标准打卡点（可选）", `event.${e.id}.point`, e.point, [["", "自定义地点"], ...POINTS.filter((a) => a.road === e.road).map((a) => [a.id, a.name])])}${field("实际地点", `event.${e.id}.place`, e.place, "text", 'placeholder="可输入任意地点"')}${field("实际桩号（选填）", `event.${e.id}.stake`, e.stake, "text", 'placeholder="K1772+300"')}${field("纬度（选填）", `event.${e.id}.lat`, e.lat, "number", 'step="any"')}${field("经度（选填）", `event.${e.id}.lng`, e.lng, "number", 'step="any"')}${area("现场工作内容", `event.${e.id}.text`, e.text, "填写检查对象、发现问题、现场情况与具体工作", "full")}${area("处置结果", `event.${e.id}.result`, e.result, "填写实际处置结果")}${area("后续跟进", `event.${e.id}.followUp`, e.followUp, "责任单位、整改期限、复查事项")}</div>${e.evidence.length ? `<div class="evidence-strip">${e.evidence.map((a,photoIndex) => `<div class="evidence"><button type="button" class="photo-thumb" data-open-photo="${photoViewerIndex(p,e.id,photoIndex)}" aria-label="放大查看 ${escape(a.name)}"><img src="data:${a.mimeType};base64,${a.dataBase64}" alt="${escape(a.name)}"></button><div><strong>${escape(a.name)}</strong><small>${escape(a.reason || "人工导入照片")}</small><details><summary>识别原文</summary><pre>${escape(a.ocrText || "暂无识别文字")}</pre></details></div></div>`).join("")}</div>` : ""}<div class="event-bottom"><label><input type="checkbox" data-confirm-event="${e.id}" ${e.confirmed ? "checked" : ""}>我已核对时间、路线、地点与工作内容</label><button class="text-button" data-event-photos="${e.id}">${icon("paperclip")}附加照片</button></div></details></article>`;
+  return `<article class="event-card" data-event-id="${e.id}"><div class="event-top"><div class="event-index">${String(i + 1).padStart(2, "0")}</div><div><strong>${escape(e.kind)}</strong><span class="tag ${acceptedEvent(e) ? "green" : "amber"}">${e.confirmed ? "已人工确认" : e.recognition?.autoAccepted ? e.recognition?.trajectory?.inferred ? "轨迹推定 · 已采用" : "可靠识别 · 已采用" : "待处理"}</span></div><div class="spacer"></div><button class="icon-button" title="上移" data-move-event="${e.id}" ${i === 0 ? "disabled" : ""}>${icon("arrow-up")}</button><button class="icon-button danger" title="删除事项" data-remove-event="${e.id}">${icon("x")}</button></div><details class="event-details" ${acceptedEvent(e)?'':'open'}><summary><strong>${escape(e.time||'时间待识别')} · ${escape(e.place||'地点待识别')}</strong><span>${escape(roadName(e.road))} · ${escape(e.recognition?.issues?.length?e.recognition.issues.join('，'):e.recognition?.method||'手动录入')}</span><small>展开查看或修改</small></summary>${trajectoryDetails(e)}${candidateButtons(e)}<div class="form-grid event-fields">${select("工作类型", `event.${e.id}.kind`, e.kind, TYPES)}${field("发生时间", `event.${e.id}.time`, e.time, "time")}${select("实际所在路线", `event.${e.id}.road`, e.road, [["", "待确认"], ...ROADS.map((r) => [r.id, r.name])])}${select("标准打卡点（可选）", `event.${e.id}.point`, e.point, [["", "自定义地点"], ...POINTS.filter((a) => a.road === e.road).map((a) => [a.id, a.name])])}${field("实际地点", `event.${e.id}.place`, e.place, "text", 'placeholder="可输入任意地点"')}${field("实际桩号（选填）", `event.${e.id}.stake`, e.stake, "text", 'placeholder="K1772+300"')}${area("现场工作内容（选填）", `event.${e.id}.text`, e.text, "施工监管、隐患排查等填写实际工作内容；日常巡路可留空", "full")}${area("处置结果", `event.${e.id}.result`, e.result, "填写实际处置结果")}${area("后续跟进", `event.${e.id}.followUp`, e.followUp, "责任单位、整改期限、复查事项")}</div>${e.evidence.length ? `<div class="evidence-strip">${e.evidence.map((a,photoIndex) => `<div class="evidence"><button type="button" class="photo-thumb" data-open-photo="${photoViewerIndex(p,e.id,photoIndex)}" aria-label="放大查看 ${escape(a.name)}"><img src="data:${a.mimeType};base64,${a.dataBase64}" alt="${escape(a.name)}"></button><div><strong>${escape(a.name)}</strong><label class="evidence-name-field"><span>照片名称（选填）</span><input type="text" data-field="attachment.${e.id}.${photoIndex}.photoName" value="${escape(a.photoName||"")}" placeholder="默认使用实际地点"></label><small>${escape(a.reason || "人工导入照片")}</small><details><summary>识别原文</summary><pre>${escape(a.ocrText || "暂无识别文字")}</pre></details></div></div>`).join("")}</div>` : ""}<div class="event-bottom"><label><input type="checkbox" data-confirm-event="${e.id}" ${e.confirmed ? "checked" : ""}>我已核对时间、路线、地点与工作内容</label><button class="text-button" data-event-photos="${e.id}">${icon("paperclip")}附加照片</button></div></details></article>`;
 }
 function trajectoryDetails(event) {
   const trajectory=event.recognition?.trajectory;
@@ -398,6 +397,10 @@ function isLocked() {
   return ["submitted", "submitting", "submission-failed"].includes(current()?.status);
 }
 function render() {
+  if(state.page!=="patrol"){
+    const p=current();
+    if(p&&!hasPatrolContent(p)){state.records=state.records.filter(item=>item.id!==p.id);state.selected="";clearTimeout(saveTimer);persist().catch(()=>{});}
+  }
   const scroll = document.querySelector(".content")?.scrollTop || 0;
   root.innerHTML = `${sidebar()}<div class="workspace">${header()}<main class="content">${state.page === "overview" ? overview() : state.page === "schedule" ? schedule() : state.page === "patrol" ? patrolEditor() : state.page === "journal" ? journals() : state.page === "records" ? archives() : personnel()}<footer class="page-footer"><span>韵家口巡查工作台</span><span>记录真实工作 · 守护公路通行</span></footer></main></div>${modal()}${state.message ? `<div class="toast" role="status">${icon("info")}${escape(state.message)}</div>` : ""}${state.busy ? `<div class="busy-indicator" role="status"><span class="spinner"></span>${escape(state.busy)}</div>` : ""}`;
   createIcons({ icons, attrs: { "stroke-width": 1.65 } });
@@ -457,8 +460,8 @@ async function importPhotos(files) {
     for(const item of classified){
       let patrol=initial;
       if(!attachTo&&item.date&&item.date!==initial.date){
-        if(wasEmpty&&!groups.size){initial.date=item.date;}
-        else{patrol=groups.get(item.date);if(!patrol){patrol=createPatrol(item.date);patrol.vehicle=initial.vehicle;patrol.officers=[...initial.officers];patrol.scheduler=initial.scheduler;state.records.unshift(patrol);}}
+        if(!groups.size&&wasEmpty){initial.date=item.date;initial.hasUserInput=true;}
+        else{patrol=groups.get(item.date);if(!patrol){patrol=createPatrol(item.date);patrol.hasUserInput=true;patrol.vehicle=initial.vehicle;patrol.officers=[...initial.officers];patrol.scheduler=initial.scheduler;state.records.unshift(patrol);}}
       }
       groups.set(patrol.date,patrol);
       const {source,...guess}=item;
@@ -466,7 +469,7 @@ async function importPhotos(files) {
       if(source.ocrError){guess.recognition.autoAccepted=false;guess.recognition.issues.push('照片识别失败，请填写');}
       let event=patrol.events.find(e=>e.id===attachTo);
       if(!event&&!attachTo&&item.time&&item.place)event=patrol.events.find(e=>!e.confirmed&&e.kind===item.kind&&(e.recognition?.autoAccepted||item.kind==='其他工作'&&item.recognition.timeSource&&e.recognition?.timeSource)&&e.time===item.time&&e.place===item.place&&e.road===item.road);
-      if(!event){event={...createEvent(patrol,item.kind),...guess,id:uid(),evidence:[]};patrol.events.push(event);}
+      if(!event){event={...createEvent(patrol,item.kind),...guess,id:uid(),evidence:[]};patrol.events.push(event);patrol.hasUserInput=true;}
       event.evidence.push(attachment);
     }
     for(const patrol of new Set(groups.values())){
@@ -524,6 +527,11 @@ function updateField(key, value) {
     const [, id, field] = key.split(".");
     target = p.events.find((e) => e.id === id);
     prop = field;
+  } else if(key.startsWith("attachment.")) {
+    const [,eventId,index,fieldName]=key.split(".");
+    const event=p.events.find(item=>item.id===eventId);
+    target=event?.evidence?.[Number(index)];
+    prop=fieldName;
   } else if (key.startsWith("routeNarrative.")) {
     p.routeNarratives??={};
     target=p.routeNarratives;
@@ -534,6 +542,7 @@ function updateField(key, value) {
   }
   if (!target) return;
   if(key.startsWith("routeMileage.")){
+    p.hasUserInput=true;
     const routeId=key.slice("routeMileage.".length);
     if(!p.routeMileages||typeof p.routeMileages!=="object")normalizePatrolMileage(p);
     p.routeMileages[routeId]=value;
@@ -543,6 +552,7 @@ function updateField(key, value) {
     return;
   }
   target[prop] = value;
+  if(!["road","scheduler"].includes(key))p.hasUserInput=true;
   if(key==='mileage')p.mileageSource='manual';
   if(key==='vehicle'&&PATROL_VEHICLES.includes(value)){try{localStorage.setItem('patrol-vehicle',value);}catch{}}
   if (key === "road") {
@@ -971,7 +981,8 @@ root.addEventListener("click", async (e) => {
 async function boot() {
   try {
     database = await openDb();
-    state.records = await dbRead();
+    state.records = (await dbRead()).filter(hasPatrolContent);
+    await persist();
   } catch (e) {
     state.saveError = "本机数据库不可用，请检查磁盘与浏览器设置";
     state.message = e.message;
