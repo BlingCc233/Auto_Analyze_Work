@@ -18,13 +18,14 @@ function observation(item,node){
  if(manual&&item.road&&item.road!==node.road)return INF;
  if(manual&&place&&!samePlace)return INF;
  const sharedRamp=/^韵家口匝道(?:入口|出口)$/.test(item.place)&&node.road==='s101'&&/^韵家口匝道(?:入口|出口)$/.test(node.place);
+ const wanfangExit=/万方城/.test(raw)&&/各行其道/.test(raw)&&['entry','exit'].includes(node.scene)&&['g6','west'].includes(node.road);
  if(direct&&!sharedRamp){if(item.road!==node.road||!samePlace)return INF;}
  if(direct&&sharedRamp&&item.road!==node.road)return INF;
  const facilityPrefix=source.geometry?.lines?.some(line=>line.source==='facility-lettering'&&line.score>=.75&&/^西宁./.test(line.text));
  const partialXining=(source.geometry?.lines||[]).some(line=>line.source==='facility-lettering'&&line.score>=.9&&/^西宁$/.test(line.text));
  if(partialXining&&/海东市/.test(raw)&&!['g-east-out','g-east-back'].includes(node.id))return INF;
  if(facilityPrefix&&(!node.place.startsWith('西宁')||node.scene!=='toll'))return INF;
- else if(place&&nodes.some(n=>canonical(n.place)===place)){
+ else if(place&&nodes.some(n=>canonical(n.place)===place)&&!wanfangExit){
   const facilityCandidate=(source.geometry?.lines||[]).some(line=>line.source==='facility-lettering'&&line.score>=.75);
   cost+=samePlace?0:facilityCandidate&&r.directRoadConfidence>=.8?7:3;
  }
@@ -36,7 +37,7 @@ function observation(item,node){
  if(streetSigns&&!['road','entry','exit'].includes(node.scene))return INF;
  const toll=/ET[C0O]|自助|TollGate|收费站/i.test(raw)||scene?.kind==='toll'&&scene.margin>.005;
  if(toll&&node.scene!=='toll')cost+=5;
- if(scene?.kind==='tunnel'&&scene.score>=.31&&scene.margin>=.015&&node.scene!=='tunnel')cost+=8;
+ if(scene?.kind==='tunnel'&&scene.score>=.265&&scene.margin>=.015&&node.scene!=='tunnel')cost+=8;
  const sceneLines=(source.geometry?.lines||[]).filter(l=>l.y>source.geometry.height*.14&&l.y<source.geometry.height*.65);
  if(sceneLines.some(l=>/^匝道$|^Ramp$/i.test(l.text))){if(!['entry','exit','ramp'].includes(node.scene))cost+=5;if(node.road!=='s101'&&/S10/i.test(raw))cost+=4;}
  if(/(?:G6|G６|G06)\s*(?:京藏|京减|京演)/i.test(location)&&node.road==='s101')cost+=3;
@@ -50,7 +51,7 @@ function transition(a,b,gap,prior){
  const key=nodes[a].id+'>'+nodes[b].id,stats=prior.edges.get(key),total=prior.totals.get(nodes[a].id)||0;
  const frequency=total>0?-Math.log(((stats?.length||0)+1)/(total+N)):0;
  const interval=stats?.length>=3?Math.min(4,Math.max(0,Math.log((stats[Math.floor(stats.length/2)]+1)/(gap+1)))):0;
- if(a===b)return gap<=1?.05:5+frequency+interval;
+ if(a===b)return gap<=1?.05:gap<=3&&['entry','exit'].includes(nodes[a].scene)?.25:5+frequency+interval;
  if(d>gap/1.5+1.5)return INF;
  return d*1.25+frequency+interval;
 }
@@ -74,7 +75,8 @@ export function applyPatrolTrajectory(items){
   const prior=historicalPrior(rows[0].date);
   const emission=rows.map((p,index)=>nodes.map(n=>index===rows.length-1&&n.scene==='entry'&&/海湖路|通海路|高速路口/.test(p.source?.ocrText||'')&&!/入口|驶入/.test(p.source?.ocrText||'')?INF:observation(p,n)));
   const forward=rows.map(()=>Array(N).fill(INF)),back=rows.map(()=>Array(N).fill(INF));
-  forward[0]=emission[0].slice();back.at(-1).fill(0);
+  const startPenalty=node=>node.id.includes('-back')||['s-exit','w-exit','g-home'].includes(node.id)?3.5:0;
+  forward[0]=emission[0].map((c,i)=>c+(rows[0].recognition?.pointConfidence>=.8?0:startPenalty(nodes[i])));back.at(-1).fill(0);
   for(let t=1;t<rows.length;t++)for(let b=0;b<N;b++){
    const gap=minutes(rows[t].time)-minutes(rows[t-1].time);
    forward[t][b]=emission[t][b]+Math.min(...nodes.map((_,a)=>forward[t-1][a]+transition(a,b,gap,prior)));
@@ -115,7 +117,7 @@ export function applyPatrolTrajectory(items){
    const raw=String(item.source.ocrText||'');
    const boundary=t===0||t===rows.length-1;
    if(boundary&&!area&&!['entry','exit'].includes(best.node.scene)&&r.pointConfidence<.8)continue;
-   if(boundary&&best.node.scene==='entry'&&!/入口|进入|宁贵高速|G0613/i.test(raw)&&r.pointConfidence<.8)continue;
+   if(boundary&&best.node.scene==='entry'&&!/入口|进入|宁贵高速|G0613/i.test(raw)&&r.pointConfidence<.8&&(t!==0||decisionMargin<3||['field','tunnel'].includes(scene?.kind)))continue;
    r.originalPlace??=item.place;
    item.road=best.node.road;item.place=place;item.point='';item.stake='';item.stakeSource='';
    item.direction=best.node.id.includes('back')?'返程':best.node.id.includes('out')?'去程':item.direction||'';

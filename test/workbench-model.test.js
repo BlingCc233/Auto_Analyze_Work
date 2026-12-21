@@ -43,7 +43,8 @@ test("manual mileage survives into official journal independently of stake dista
   assert.deepEqual(validatePatrol(p), []);
   const plan = buildPlan(p);
   assert.equal(plan.journals[0].payload.inspectionLength, "86.7");
-  assert.match(plan.records[0].payload.describes, /施工监管/);
+  assert.doesNotMatch(plan.records[0].payload.describes, /施工监管。/);
+  assert.match(plan.records[0].payload.describes, /检查作业区标志和安全防护/);
   assert.match(plan.records[0].payload.describes, /补充锥桶/);
   assert.equal(plan.schedules[0].payload.schedulePersonnel, "兰萍萍");
 });
@@ -102,7 +103,8 @@ test("free activities generate factual narrative without unsupported all-clear c
   p.events[0].kind = "隐患排查";
   p.condition = "待确认";
   const text = buildNarrative(p);
-  assert.match(text, /隐患排查/);
+  assert.doesNotMatch(text, /隐患排查。/);
+  assert.match(text, /检查作业区标志和安全防护/);
   assert.ok(!text.includes("无异常"));
   assert.ok(!text.includes("经人工确认为畅通"));
 });
@@ -148,7 +150,7 @@ test("mixed route patrol keeps one daily record per route including return visit
   assert.equal(plan.records.length,2);
   assert.deepEqual(plan.records.map(record=>record.payload.roadNum),["G6","S101"]);
   assert.deepEqual(plan.records.map(record=>[record.payload.checkStartTime.slice(11,16),record.payload.checkEndTime.slice(11,16)]),[["09:15","11:15"],["10:15","10:15"]]);
-  assert.deepEqual(plan.records.map(record=>record.attachments.map(file=>file.name)),[["K1772养护现场.jpg","朝阳互通立交区.jpg"],["互助主线收费站.jpg"]]);
+  assert.deepEqual(plan.records.map(record=>record.attachments.map(file=>file.name)),[["施工监管.jpg","朝阳互通立交区.jpg"],["隐患排查.jpg"]]);
   assert.match(plan.records[0].payload.describes,/由S101西宁高速转入G6京藏高速平西段继续巡查/);
   for(const record of plan.records)for(const key of ['startKilometer','startMeter','endKilometer','endMeter'])assert.notEqual(record.payload[key],undefined);
   const attachmentOwners=new Map();for(const record of plan.records)for(const file of record.attachments){const identity=file.dataBase64;attachmentOwners.set(identity,(attachmentOwners.get(identity)||0)+1);}

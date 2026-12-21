@@ -2,7 +2,7 @@ import { classifyPhotoBatch } from './photo-classifier.js';
 import { createEvent } from './workbench-model.js';
 
 export function canRefreshRecognition(event) {
-  return Boolean(event.recognition && event.evidence?.length && event.evidence.every(attachment => attachment.ocrText?.trim()) && !event.confirmed && !event.manuallyEdited && !event.recognition.issues?.some(issue => issue.includes('手动修改')));
+  return Boolean(event.recognition && event.evidence?.length && event.evidence.every(attachment => attachment.ocrText?.trim() || attachment.sceneEvidence || attachment.geometry) && !event.confirmed && !event.manuallyEdited && !event.recognition.issues?.some(issue => issue.includes('手动修改')));
 }
 
 export function refreshRecognition(patrol) {
@@ -43,24 +43,31 @@ export function refreshRecognition(patrol) {
 export function reviewCandidates(event) {
   const output = [];
   const add = candidate => {
-    if (!candidate.road || !candidate.place || output.some(item => item.road === candidate.road && item.place === candidate.place)) return;
+    if (!candidate?.road || !candidate?.place || candidate.place === '沿途工作现场' || output.some(item => item.road === candidate.road && item.place === candidate.place)) return;
     output.push({ road: candidate.road, place: candidate.place, point: candidate.point || '', stake: candidate.stake || '' });
   };
-  if (event.road && event.recognition?.pointConfidence >= .88) add(event);
+  if (event.road && event.recognition?.pointConfidence >= .85) add(event);
+  if (event.recognition?.trajectory?.candidate) add(event.recognition.trajectory.candidate);
+  for (const candidate of event.recognition?.trajectory?.alternatives || []) {
+    if ((candidate.extraCost ?? 99) <= 6) add(candidate);
+  }
   for (const candidate of event.recognition?.locationAlternatives || []) {
-    if ((candidate.score ?? candidate.confidence) >= .8) add(candidate);
+    if ((candidate.score ?? candidate.confidence) >= .78) add(candidate);
+  }
+  for (const candidate of event.recognition?.sequenceModel?.visual || []) {
+    if ((candidate.similarity ?? 0) >= .42) add(candidate);
   }
   for (const candidate of event.recognition?.candidates || []) {
-    if (candidate.confidence >= .8) add(candidate);
+    if (candidate.confidence >= .78) add(candidate);
   }
-  return output.slice(0, 3);
+  return output.slice(0, 4);
 }
 
 export function applyReviewCandidate(event, candidate) {
   if (!candidate?.road || !candidate?.place) throw new Error('候选地点不完整');
   Object.assign(event, candidate, { manuallyEdited: true });
   const unresolved = (event.recognition?.issues || []).filter(issue => /时间|时钟|裁剪|日期|失败/.test(issue));
-  event.confirmed = /^([01]\d|2[0-3]):[0-5]\d$/.test(event.time || '') && Boolean(event.text?.trim()) && event.recognition?.timeConfidence >= .9 && unresolved.length === 0;
-  event.recognition = { ...event.recognition, autoAccepted: false, issues: event.confirmed ? [] : [...new Set([...unresolved, '请核对时间和工作内容'])] };
+  event.confirmed = /^([01]\d|2[0-3]):[0-5]\d$/.test(event.time || '') && (event.recognition?.timeConfidence >= .9 || !unresolved.length) && unresolved.length === 0;
+  event.recognition = { ...event.recognition, autoAccepted: false, issues: event.confirmed ? [] : [...new Set([...unresolved, '请补充发生时间后勾选核对'])] };
   return event.confirmed;
 }

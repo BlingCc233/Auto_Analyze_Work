@@ -81,22 +81,29 @@ function decode(rows){
  for(let t=0;t<rows.length;t++){
   const p=rows[t],r=p.recognition;if(!r)continue;
   if(visuals[t].field){r.sequenceModel={status:'照片特征符合沿途工作现场，保留实际地点'};r.nonCheckpoint=true;continue;}
-  if(bestTotal>=INF){r.sequenceModel={status:'可靠证据无法组成同一趟历史行程',eligibleTrips};continue;}
+  const visualTop=visuals[t].top.slice(0,3).map(a=>({...model.vocabulary[a.state],similarity:Number(a.score.toFixed(4))}));
+  if(bestTotal>=INF){
+   r.sequenceModel={status:'跨路线行程使用路网与视觉特征联合推断',eligibleTrips,visualOnly:true,evidence:model.vocabulary.map((s,i)=>({...s,visualScore:visuals[t].available?visuals[t].scores[i]:0,sequenceCost:0})),visual:visualTop,margin:0};
+   continue;
+  }
   const ranked=costs[t].map((cost,state)=>({state,cost})).sort((a,b)=>a.cost-b.cost),best=ranked[0];
   const margin=ranked[1].cost-best.cost,target=model.vocabulary[best.state];
-  r.sequenceModel={version:model.version,eligibleTrips,candidate:{road:target.road,place:target.place},evidence:model.vocabulary.map((s,i)=>({...s,visualScore:visuals[t].available?visuals[t].scores[i]:0,sequenceCost:Math.min(12,Math.max(0,costs[t][i]-bestTotal))})),visual:visuals[t].top.slice(0,3).map(a=>({...model.vocabulary[a.state],similarity:Number(a.score.toFixed(4))})),margin:Number(Math.min(50,margin).toFixed(3))};
+  r.sequenceModel={version:model.version,eligibleTrips,candidate:{road:target.road,place:target.place},evidence:model.vocabulary.map((s,i)=>({...s,visualScore:visuals[t].available?visuals[t].scores[i]:0,sequenceCost:Math.min(12,Math.max(0,costs[t][i]-bestTotal))})),visual:visualTop,margin:Number(Math.min(50,margin).toFixed(3))};
   r.trajectory={method:'历史整趟行程序列与照片特征',anchors:anchors.map(a=>({time:a.time,road:a.road,place:a.place})),anchorTimes:anchors.map(a=>a.time),candidate:{road:target.road,place:target.place},margin:r.sequenceModel.margin,alternatives:ranked.slice(0,3).map(a=>({...model.vocabulary[a.state],extraCost:Number(Math.min(50,a.cost-bestTotal).toFixed(3))})),inferred:false};
   // The constrained road-network decoder combines these learned likelihoods
   // with interchange and carriageway-direction constraints.
  }
 }
 export function learnedCheckpointCost(item,node){
- const evidence=item.recognition?.sequenceModel?.evidence;
+ const seq=item.recognition?.sequenceModel,evidence=seq?.evidence;
  if(!evidence)return 0;
  const match=evidence.find(p=>p.road===node.road&&canonical(p.place)===canonical(node.place));
  if(!match)return 0;
  const bestVisual=Math.max(...evidence.map(p=>p.visualScore));
- return (match.sequenceCost>=12?7:Math.min(7,match.sequenceCost*.65))+(match.visualScore<=0?0:Math.min(2,Math.max(0,bestVisual-match.visualScore)*4));
+ if(seq.visualOnly)return bestVisual<=0?0:Math.min(4.5,Math.max(0,bestVisual-match.visualScore)*5.5);
+ const visualPenalty=match.visualScore<=0?0:Math.min(2,Math.max(0,bestVisual-match.visualScore)*4);
+ if(bestVisual>=.68&&match.visualScore>=bestVisual-.02)return visualPenalty;
+ return (match.sequenceCost>=12?7:Math.min(7,match.sequenceCost*.65))+visualPenalty;
 }
 export function applyLearnedPatrolSequence(items){
  const ordered=[...items].filter(p=>p.date&&/^\d\d:\d\d$/.test(p.time)&&p.kind==='日常巡查').sort((a,b)=>a.date.localeCompare(b.date)||a.time.localeCompare(b.time));

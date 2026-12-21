@@ -158,6 +158,9 @@ async function createWorkbenchWindow() {
   workbench.once("ready-to-show", () => {
     if (workbench && !workbench.isDestroyed()) workbench.show();
   });
+  workbench.on("focus", () => {
+    if (workbench && !workbench.isDestroyed()) workbench.webContents.focus();
+  });
   workbench.on("close", lifecycle.handleMainWindowClose);
   workbench.on("closed", () => {
     workbench = null;

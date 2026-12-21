@@ -4,11 +4,13 @@ import {locationEvidence,resolveLocation,photoCoordinates} from './recognition-l
 import {applyRouteContext} from './recognition-context.js';
 import {applyLearnedPatrolSequence} from './patrol-sequence.js';
 import {applyPatrolTrajectory} from './patrol-trajectory.js';
+import {classifyPatrolScene} from './patrol-photo-model.js';
 import {POINTS,ROADS} from './workbench-model.js';
 import {readDate,selectClockEvidence} from './time-evidence.js';
 import {cleanRecognitionText,nearestPlace,normalizePlace} from './recognition-features.js';
 const aliases=[
  {place:'朝阳互通立交区',roads:['g6','west'],point:'chaoyang',stake:'K1800+500',pattern:/兴海路79号院|鲁青水上公园|锦绣江南/},
+ {place:'朝阳互通立交区',road:'g6',point:'chaoyang',stake:'K1800+500',pattern:/朝阳东路[\s\S]*朝阳物流|朝阳物流[\s\S]*园区/},
  {place:'高速入口',roads:['g6','west'],pattern:/同仁路小区|寺台子安置小区|祁连路派出所|万方城/},
  {place:'柴达木路高速路口',roads:['g6','west'],pattern:/朝阳绿岛公园|柴达木路[\s\S]*(?:海湖路|通海路)/},
  {place:'海东主线收费站',road:'g6',point:'haidong',stake:'K1779+800',pattern:/永庆路|(?:海东|海[东冬])(?:主线)?收费站/},
@@ -40,11 +42,11 @@ function evidenceText(result){
 }
 function kindFromText(text){
  if(/联席会|联席会议|路警企/.test(text))return '其他工作';
- if(/施工现场|养护作业|施工监管|占用(?:行车道|超车道)|作业区/.test(text))return '施工监管';
+ if(/施工现场|养护作业|施工监管|占用(?:行车道|超车道)|作业区|运维工作站|公安监控|机电施工|交安设施|光缆施工/.test(text))return '施工监管';
  if(/开展.{0,8}治超|治超检查|超限治理|查验货运车辆/.test(text))return '治超检查';
  if(/隐患排查|风险排查|高边坡检查/.test(text))return '隐患排查';
  if(/交通事故|事故处置|追尾/.test(text))return '事故处置';
- if(/除雪保通|应急保通|交通疏导/.test(text))return '应急保通';
+ if(/除雪保通|应急保通|交通疏导|融雪剂|防滑料|积雪结冰/.test(text))return '应急保通';
  return '日常巡查';
 }
 function coordinateEvidence(text){
@@ -75,6 +77,7 @@ export function classifyPhoto(result={},name='',options={}){
  if(/北山美丽园/.test(locationLine)&&/火车站/.test(source)&&/1[.．]8\s*km/i.test(source))matches.unshift({place:'站西巷匝道',road:'g6'});
  if(/西宁[西曲疗的]|凤凰新型农村/.test(locationLine)&&/ETC/i.test(source))matches.unshift({place:'西宁西收费站',road:'west',point:'xiningxi'});
  if(/西宁市[·.\s]*G[0O]?611/.test(locationLine)&&/[湟澳]源|格尔[木术]/.test(compact)&&!/S10[1I]/.test(compact))matches.unshift({place:'西宁西方向',road:'west'});
+ if(/事故多发路段/.test(compact)&&/选材|造经典/.test(compact))matches.unshift({place:'西宁西方向',road:'west'});
  if(/河湟新区|河冷新区/.test(compact)&&/西/.test(compact)&&/ETC|客车|车道/i.test(compact))matches.unshift({place:'海东主线收费站',road:'g6',point:'haidong',stake:'K1779+800'});
  if(/互.*助南/.test(scene)&&/收费站|TollGate|ETC/i.test(source))matches.unshift({place:'互助南收费站',road:'s101',point:'huzhu-s'});
  if(/互助/.test(scene)&&!/互助[南东]/.test(scene)&&/ETC|自助取卡/i.test(source)&&!matches.some(p=>p.road==='s101'))matches.push({place:'互助主线收费站',road:'s101',point:'huzhu-main',stake:'K4+500'});
@@ -85,10 +88,14 @@ export function classifyPhoto(result={},name='',options={}){
  if(facilityLines.some(line=>/^西宁$/.test(line.text))&&/海东市/.test(locationLine))matches.unshift({place:'西宁东收费站',road:'g6',tentative:true});
  if(facilityLines.some(line=>/^海东$/.test(line.text)))matches.unshift({place:'海东主线收费站',road:'g6',point:'haidong'});
  if(facilityLines.some(line=>/^互助$/.test(line.text))&&/西互高速/.test(locationLine))matches.unshift({place:'互助主线收费站',road:'s101',point:'huzhu-main'});
- if((result.geometry?.lines||[]).some(line=>line.source==='facility-lettering'&&line.score>=.75&&/^西宁[车室玉]$/.test(line.text)))matches.unshift({place:'西宁东收费站',road:'g6',tentative:true});
+ if((result.geometry?.lines||[]).some(line=>line.source==='facility-lettering'&&line.score>=.75&&/^西宁[东车室玉]$/.test(line.text))){
+  const tollScene=result.sceneEvidence?.kind==='toll'||/ETC|TC|车道|收费/i.test(source);
+  matches.unshift({place:'西宁东收费站',road:'g6',tentative:!tollScene});
+ }
  if(facilityLines.some(line=>/西宁西/.test(line.text)))matches.unshift({place:'西宁西收费站',road:'west',point:'xiningxi'});
  if((result.geometry?.lines||[]).some(line=>line.source==='red-facility-name'&&line.score>=.80&&/^西宁东$/.test(line.text))&&/车道|ETC|自助/i.test(source))matches.unshift({place:'西宁东收费站',road:'g6'});
  if(facilityLines.some(line=>/^平安$/.test(line.text))&&/ETC|自助缴费/i.test(source))matches.unshift({place:'平安收费站',road:'g6',point:'pingan',stake:'K1766+600'});
+ if(facilityLines.some(line=>/^安$/.test(line.text)&&line.score>=.9&&line.y<(result.geometry?.height||2000)*.52)&&/自助缴费/.test(source)&&/ETC/i.test(source))matches.unshift({place:'平安收费站',road:'g6',point:'pingan',stake:'K1766+600'});
  if(/民和路/.test(compact)&&/互助路/.test(compact)&&/八一路/.test(compact)&&/500m/i.test(compact))matches.unshift({place:'韵家口匝道出口',road:'s101'});
  if(/朝阳北/.test(scene)&&/平安/.test(scene)&&/互助/.test(scene)&&/祁连路|胜利路/.test(scene)&&!/ETC/i.test(source))matches.push({place:'朝阳互通立交区',roads:['west','g6'],point:'chaoyang',stake:'K1800+500',transition:true});
  for(const point of POINTS){if(point.aliases.some(a=>compact.includes(a.replace(/\s/g,'')))&&!matches.some(a=>a.place===point.name))matches.push({place:point.name,road:point.road,point:point.id,stake:point.stake});}
@@ -122,13 +129,23 @@ export function classifyPhoto(result={},name='',options={}){
   const exactLocation=cleanRecognitionText(locationLine);
   if(exactLocation&&exactLocation===learned.location&&support.length&&!opponents.length&&supportRoads.size===1){match={place:learned.place,road:learned.road};method='历史样本位置映射';pointConfidence=new Set(support.map(p=>p.date)).size>=2?.96:.88;}
  }
+ const date=readDate(raw);
+ const visualScene=classifyPatrolScene(result.sceneEvidence?.features,options.excludeDate||date||'');
+ const visualTop=visualScene?.top?.[0]?{...visualScene.vocabulary[visualScene.top[0].state],score:visualScene.top[0].score,margin:visualScene.top[0].score-(visualScene.top[1]?.score||0)}:null;
+ const canopyHasHai=(result.geometry?.lines||[]).some(line=>line.y<(result.geometry?.height||2000)*.58&&line.score>=.6&&/海/.test(line.text));
+ if(!match&&visualScene?.reliable&&visualTop?.road&&visualTop.place!=='沿途工作现场'&&visualTop.score>=.72&&visualTop.margin>=.30&&!location.specific&&(visualTop.place!=='海东主线收费站'||canopyHasHai)){
+  const point=POINTS.find(p=>p.name===visualTop.place&&p.road===visualTop.road);
+  match={place:visualTop.place,road:visualTop.road,point:point?.id||'',stake:point?.stake||''};
+  method='照片场景与设施特征识别';pointConfidence=.95;
+ }
  const directStation=matches.find(m=>/收费站$/.test(m.place)&&source.includes(m.place));
  if(directStation){match=directStation;method='照片明确地点名称';pointConfidence=.96;}
  const explicitStake=source.match(/K\s*(\d{1,4})\s*\+\s*(\d{1,3})/i);
- const kind=kindFromText(source);
+ let kind=kindFromText(source);
+ const fieldPhoto=visualTop?.place==='沿途工作现场'&&visualTop.score>=.55&&result.sceneEvidence?.kind==='field';
+ if(kind==='日常巡查'&&fieldPhoto&&!match&&!time.reliable)kind='隐患排查';
  const venue=kind==='其他工作'&&/联席会/.test(source)?source.match(/互助[南东](?=综合管理站)/)?.[0]:'';
  if(venue){match={place:`${venue}收费站`,road:'s101',point:venue==='互助南'?'huzhu-s':'huzhu-e'};pointConfidence=.96;method='会议场所单位名称';}
- const date=readDate(raw);
  const road=ambiguity?'':match?.road||'';
  const place=kind==='其他工作'&&/联席会/.test(source)&&!venue?'':match?.place||locationLine||'';
  const issues=[];
@@ -136,11 +153,10 @@ export function classifyPhoto(result={},name='',options={}){
  if(!time.reliable)issues.push(time.reason||'时间识别需要核对');
  if(!road)issues.push(ambiguity&&conflicting.length?'路线证据冲突':'路线需要确认');
  if(!place||pointConfidence<.93)issues.push('地点证据不足');
- if(kind!=='日常巡查')issues.push('专项工作内容需要补充');
  if(coord&&!gps&&/曹家堡|国际机场/.test(source)&&kind==='日常巡查'&&pointConfidence<.93)issues.push('沿途地点不属于常态打卡点');
- const accepted=issues.length===0;
+ const accepted=issues.length===0&&kind==='日常巡查';
  return {time:time.value,date,road,transition:Boolean(match?.transition),routeOptions:match?.roads|| (road?[road]:[]),point:match?.point||'',place,stake:explicitStake?`K${Number(explicitStake[1])}+${explicitStake[2].padStart(3,'0')}`:match?.stake||'',stakeSource:explicitStake?'photo':match?.stake?'verified-point':'',lat:coord?.lat||'',lng:coord?.lng||'',kind,confirmed:false,
- text:kind==='其他工作'&&/联席会/.test(source)?'参加路警企联席会议，留存会议现场照片。':place?`巡查至${place}，留存现场巡查照片。`:'',
+ text:kind==='其他工作'&&/联席会/.test(source)?'参加路警企联席会议，留存会议现场照片。':kind==='日常巡查'&&place?`巡查至${place}，留存现场巡查照片。`:'',
  recognition:{version:3,method,locationAlternatives:learnedLocation.alternatives,locationKey:location.key,clockContextCandidates:clockContextCandidates(),timeConfidence:time.confidence,pointConfidence,directRoadConfidence:road?pointConfidence:0,autoAccepted:accepted,issues,alternatives:learned?.alternatives||[],timeCandidates:time.candidates?.slice(0,3)||[]},
  reason:issues.length?issues.join('，'):`${method}，水印时间识别一致`};
 }
@@ -171,7 +187,7 @@ export function classifyPhotoBatch(photos,options={}){
  const items=photos.map(p=>{const guess=classifyPhoto(p,p.name||p.fileName||'',options);return {...guess,...p.confirmedFields,recognition:p.confirmedFields?{...guess.recognition,pointConfidence:1,timeConfidence:1,autoAccepted:false,method:'本机已核对事项',issues:[]}:guess.recognition,source:p};});
  const counts=new Map();for(const item of items)if(item.date)counts.set(item.date,(counts.get(item.date)||0)+1);
  const dominant=[...counts].sort((a,b)=>b[1]-a[1])[0];
- if(dominant&&dominant[1]>=2&&dominant[1]>=items.filter(p=>p.time).length*.6){for(const item of items)if(!item.date){item.date=dominant[0];item.recognition.dateSource='batch-consensus';if(item.time)item.recognition.issues=item.recognition.issues.filter(issue=>issue!=='照片日期需要确认');item.recognition.autoAccepted=item.recognition.issues.length===0;}}
+ if(dominant&&dominant[1]>=2&&dominant[1]>=items.filter(p=>p.time).length*.6){for(const item of items)if(!item.date){item.date=dominant[0];item.recognition.dateSource='batch-consensus';item.recognition.issues=item.recognition.issues.filter(issue=>issue!=='照片日期需要确认');item.recognition.autoAccepted=item.recognition.issues.length===0&&item.kind==='日常巡查';}}
  const meetings=items.filter(item=>item.kind==='其他工作'&&/联席会/.test(item.text));
  const venue=meetings.find(item=>item.recognition.method==='会议场所单位名称');
  if(venue){const arrival=items.find(item=>item.time&&item.place===venue.place&&item.kind==='日常巡查');for(const meeting of meetings){if(!meeting.place){meeting.place=venue.place;meeting.road=venue.road;meeting.recognition.method='同批会议场所线索';}if(!meeting.time&&arrival){meeting.time=arrival.time;meeting.recognition.timeSource='同批到达照片推定';meeting.recognition.issues.push('会议时间按到达照片推定，请核对');}meeting.recognition.autoAccepted=false;}}

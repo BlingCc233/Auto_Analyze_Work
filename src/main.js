@@ -18,6 +18,8 @@ import {
   normalizePatrolRecord,
   normalizePatrolMileage,
   patrolMileageRoutes,
+  routeUploadPhotoMap,
+  defaultPhotoBaseName,
 } from "./workbench-model.js";
 import { classifyPhotoBatch, acceptedEvent, batchSummary, routeSegments } from "./photo-classifier.js";
 import { recognizePatrolImage } from "./ocr.js";
@@ -53,6 +55,10 @@ const state = {
   busy: "",
   message: "",
   dialog: null,
+  returnDialog: null,
+  modalError: "",
+  confirmDialog: null,
+  openEvents: new Set(),
   issues: [],
   preflight: null,
   saveError: "",
@@ -170,15 +176,41 @@ async function official(name, payload) {
 async function run(label, fn) {
   if (state.busy) return;
   state.busy = label;
+  state.modalError = "";
   render();
   try {
     await fn();
   } catch (e) {
-    notify(e.message || String(e));
+    const msg = e.message || String(e);
+    if (state.dialog) state.modalError = msg;
+    notify(msg);
   } finally {
     state.busy = "";
     render();
   }
+}
+function askConfirm({ title = "请确认操作", message = "", confirmText = "确认", danger = false }) {
+  return new Promise((resolve) => {
+    state.confirmDialog = { title, message, confirmText, danger, resolve };
+    render();
+  });
+}
+function closeConfirm(accepted) {
+  const pending = state.confirmDialog;
+  if (!pending) return;
+  state.confirmDialog = null;
+  render();
+  pending.resolve(Boolean(accepted));
+}
+function focusNewEvent(eventId) {
+  state.openEvents.add(eventId);
+  render();
+  requestAnimationFrame(() => {
+    const card = document.querySelector(`[data-event-id="${eventId}"]`);
+    card?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    const firstEmpty = card?.querySelector('input[data-field$=".time"], input[data-field$=".place"], textarea[data-field$=".text"]');
+    firstEmpty?.focus();
+  });
 }
 function selectRecord(id, tab = "patrol") {
   state.selected = id;
@@ -297,10 +329,13 @@ function patrolForm(p) {
     )}</div></fieldset>${area("本次巡查重点", "focus", p.focus, "自由填写巡查计划和工作重点", "full")}</div><div class="form-footer"><span>${icon("hard-drive")}输入后自动保存于本机</span>${button("下一步 · 打卡与工作", "next-events", "primary", "arrow-right")}</div></div>`;
 }
 function eventEditor(p) {
-  return `<div class="panel form-panel"><div class="section-heading"><div><p class="eyebrow">02 / FIELD ACTIVITY</p><h2>打卡与沿途工作</h2></div><div class="actions">${button("更新识别建议", "refresh-recognition", "secondary", "refresh-cw")}${button("导入照片", "photos", "secondary", "image-plus")}${button("添加事项", "add-event", "primary", "plus")}</div></div><div class="activity-types">${TYPES.map((t, i) => `<button data-add-kind="${t}">${icon(["map-pin", "hard-hat", "truck", "shield-alert", "triangle-alert", "traffic-cone", "megaphone", "ellipsis"][i])}${t}</button>`).join("")}</div><input type="file" id="photo-input" accept="image/jpeg,image/png" multiple hidden><input type="file" id="folder-input" accept="image/jpeg,image/png" webkitdirectory multiple hidden><div class="photo-drop-zone">${icon("images")}<div><strong>把全天照片或整个文件夹拖到这里</strong><p>自动按照片时间串联整趟行程，结合三条路线、去返程与常态打卡点补全位置。</p></div>${button("选择文件夹", "photo-folder", "secondary")}</div>${p.events.length ? `<div class="recognition-overview"><div><strong>${p.events.filter(acceptedEvent).length} 项已采用</strong><span>${p.events.filter(e=>!acceptedEvent(e)).length} 项待处理</span></div><button class="text-button" data-action="toggle-review">${state.eventReviewOnly?"查看全部事项":"只看待处理"}</button></div><div class="route-segments">${routeSegments(p.events).map(segment=>`<div class="route-segment"><span class="tag ${segment.road?'green':'amber'}">${escape(segment.road?roadName(segment.road):'路线待识别')}</span><strong>${segment.start}—${segment.end}</strong><small>${segment.events.length} 项 · ${escape(segment.events[0].place||'地点待识别')}</small></div>`).join('')}</div><div class="timeline">${p.events.map((e, i) => !state.eventReviewOnly||!acceptedEvent(e)?eventCard(e, i, p):'').join("")}</div>` : `<div class="empty">${icon("map-pin-plus")}<h3>沿途发生的工作，都可以记下来</h3><p>添加打卡、施工监管、治超或自定义事项。也可以先导入现场照片。</p></div>`}<div class="form-footer"><span>按实际时间生成记录，支持任意地点和桩号</span>${button("下一步 · 日志与记录", "next-journal", "primary", "arrow-right")}</div></div>`;
+  const uploadMap = routeUploadPhotoMap(p);
+  return `<div class="panel form-panel"><div class="section-heading"><div><p class="eyebrow">02 / FIELD ACTIVITY</p><h2>打卡与沿途工作</h2></div><div class="actions">${button("更新识别建议", "refresh-recognition", "secondary", "refresh-cw")}${button("导入照片", "photos", "secondary", "image-plus")}${button("添加事项", "add-event", "primary", "plus")}</div></div><div class="activity-types">${TYPES.map((t, i) => `<button data-add-kind="${t}">${icon(["map-pin", "hard-hat", "truck", "shield-alert", "triangle-alert", "traffic-cone", "megaphone", "ellipsis"][i])}${t}</button>`).join("")}</div><input type="file" id="photo-input" accept="image/jpeg,image/png" multiple hidden><input type="file" id="folder-input" accept="image/jpeg,image/png" webkitdirectory multiple hidden><div class="photo-drop-zone">${icon("images")}<div><strong>把全天照片或整个文件夹拖到这里</strong><p>自动按照片时间串联整趟行程，结合三条路线、去返程与常态打卡点补全位置。</p></div>${button("选择文件夹", "photo-folder", "secondary")}</div>${p.events.length ? `<div class="recognition-overview"><div><strong>${p.events.filter(acceptedEvent).length} 项已采用</strong><span>${p.events.filter(e=>!acceptedEvent(e)).length} 项待处理</span></div><button class="text-button" data-action="toggle-review">${state.eventReviewOnly?"查看全部事项":"只看待处理"}</button></div><div class="route-segments">${routeSegments(p.events).map(segment=>`<div class="route-segment"><span class="tag ${segment.road?'green':'amber'}">${escape(segment.road?roadName(segment.road):'路线待识别')}</span><strong>${segment.start}—${segment.end}</strong><small>${segment.events.length} 项 · ${escape(segment.events[0].place||'地点待识别')}</small></div>`).join('')}</div><div class="timeline">${p.events.map((e, i) => !state.eventReviewOnly||!acceptedEvent(e)?eventCard(e, i, p, uploadMap):'').join("")}</div>` : `<div class="empty">${icon("map-pin-plus")}<h3>沿途发生的工作，都可以记下来</h3><p>添加打卡、施工监管、治超或自定义事项。也可以先导入现场照片。</p></div>`}<div class="form-footer"><span>按实际时间生成记录，支持任意地点和桩号</span>${button("下一步 · 日志与记录", "next-journal", "primary", "arrow-right")}</div></div>`;
 }
-function eventCard(e, i, p) {
-  return `<article class="event-card" data-event-id="${e.id}"><div class="event-top"><div class="event-index">${String(i + 1).padStart(2, "0")}</div><div><strong>${escape(e.kind)}</strong><span class="tag ${acceptedEvent(e) ? "green" : "amber"}">${e.confirmed ? "已人工确认" : e.recognition?.autoAccepted ? e.recognition?.trajectory?.inferred ? "轨迹推定 · 已采用" : "可靠识别 · 已采用" : "待处理"}</span></div><div class="spacer"></div><button class="icon-button" title="上移" data-move-event="${e.id}" ${i === 0 ? "disabled" : ""}>${icon("arrow-up")}</button><button class="icon-button danger" title="删除事项" data-remove-event="${e.id}">${icon("x")}</button></div><details class="event-details" ${acceptedEvent(e)?'':'open'}><summary><strong>${escape(e.time||'时间待识别')} · ${escape(e.place||'地点待识别')}</strong><span>${escape(roadName(e.road))} · ${escape(e.recognition?.issues?.length?e.recognition.issues.join('，'):e.recognition?.method||'手动录入')}</span><small>展开查看或修改</small></summary>${trajectoryDetails(e)}${candidateButtons(e)}<div class="form-grid event-fields">${select("工作类型", `event.${e.id}.kind`, e.kind, TYPES)}${field("发生时间", `event.${e.id}.time`, e.time, "time")}${select("实际所在路线", `event.${e.id}.road`, e.road, [["", "待确认"], ...ROADS.map((r) => [r.id, r.name])])}${select("标准打卡点（可选）", `event.${e.id}.point`, e.point, [["", "自定义地点"], ...POINTS.filter((a) => a.road === e.road).map((a) => [a.id, a.name])])}${field("实际地点", `event.${e.id}.place`, e.place, "text", 'placeholder="可输入任意地点"')}${field("实际桩号（选填）", `event.${e.id}.stake`, e.stake, "text", 'placeholder="K1772+300"')}${area("现场工作内容（选填）", `event.${e.id}.text`, e.text, "施工监管、隐患排查等填写实际工作内容；日常巡路可留空", "full")}${area("处置结果", `event.${e.id}.result`, e.result, "填写实际处置结果")}${area("后续跟进", `event.${e.id}.followUp`, e.followUp, "责任单位、整改期限、复查事项")}</div>${e.evidence.length ? `<div class="evidence-strip">${e.evidence.map((a,photoIndex) => `<div class="evidence"><button type="button" class="photo-thumb" data-open-photo="${photoViewerIndex(p,e.id,photoIndex)}" aria-label="放大查看 ${escape(a.name)}"><img src="data:${a.mimeType};base64,${a.dataBase64}" alt="${escape(a.name)}"></button><div><strong>${escape(a.name)}</strong><label class="evidence-name-field"><span>照片名称（选填）</span><input type="text" data-field="attachment.${e.id}.${photoIndex}.photoName" value="${escape(a.photoName||"")}" placeholder="默认使用实际地点"></label><small>${escape(a.reason || "人工导入照片")}</small><details><summary>识别原文</summary><pre>${escape(a.ocrText || "暂无识别文字")}</pre></details></div></div>`).join("")}</div>` : ""}<div class="event-bottom"><label><input type="checkbox" data-confirm-event="${e.id}" ${e.confirmed ? "checked" : ""}>我已核对时间、路线、地点与工作内容</label><button class="text-button" data-event-photos="${e.id}">${icon("paperclip")}附加照片</button></div></details></article>`;
+function eventCard(e, i, p, uploadMap = new Map()) {
+  const isOpen = state.openEvents.has(e.id) || (!acceptedEvent(e) && !state.openEvents.has(`closed:${e.id}`));
+  const photoPlaceholder = e.kind === "日常巡查" ? `默认：${e.place || "打卡点名称"}` : `默认：${e.kind}`;
+  return `<article class="event-card" data-event-id="${e.id}"><div class="event-top"><div class="event-index">${String(i + 1).padStart(2, "0")}</div><div><strong>${escape(e.kind)}</strong><span class="tag ${acceptedEvent(e) ? "green" : "amber"}">${e.confirmed ? "已人工确认" : e.recognition?.autoAccepted ? e.recognition?.trajectory?.inferred ? "轨迹推定 · 已采用" : "可靠识别 · 已采用" : "待处理"}</span></div><div class="spacer"></div><button class="icon-button" title="上移" data-move-event="${e.id}" ${i === 0 ? "disabled" : ""}>${icon("arrow-up")}</button><button class="icon-button danger" title="删除事项" data-remove-event="${e.id}">${icon("x")}</button></div><details class="event-details" data-event-details="${e.id}" ${isOpen?'open':''}><summary><strong>${escape(e.time||'时间待填写')} · ${escape(e.place||(e.kind==='日常巡查'?'地点待识别':`${e.kind}地点待填写`))}</strong><span>${escape(e.road?roadName(e.road):'路线待选择')} · ${escape(e.recognition?.issues?.length?e.recognition.issues.join('，'):e.recognition?.method||'手动录入')}</span><small>展开查看或修改</small></summary>${trajectoryDetails(e)}${candidateButtons(e)}<div class="form-grid event-fields">${select("工作类型", `event.${e.id}.kind`, e.kind, TYPES)}${field("发生时间", `event.${e.id}.time`, e.time, "time")}${select("实际所在路线", `event.${e.id}.road`, e.road, [["", "待确认"], ...ROADS.map((r) => [r.id, r.name])])}${select("标准打卡点（可选）", `event.${e.id}.point`, e.point, [["", "自定义地点"], ...POINTS.filter((a) => a.road === e.road).map((a) => [a.id, a.name])])}${field("实际地点", `event.${e.id}.place`, e.place, "text", 'placeholder="可输入任意地点"')}${field("实际桩号（选填）", `event.${e.id}.stake`, e.stake, "text", 'placeholder="K1772+300"')}${area("现场工作内容（选填）", `event.${e.id}.text`, e.text, "施工监管、隐患排查等填写实际工作内容；日常巡路可留空", "full")}${area("处置结果", `event.${e.id}.result`, e.result, "填写实际处置结果")}${area("后续跟进", `event.${e.id}.followUp`, e.followUp, "责任单位、整改期限、复查事项")}</div>${e.evidence.length ? `<div class="evidence-strip">${e.evidence.map((a,photoIndex) => {const uploadName = uploadMap.get(a.id || a) || `${defaultPhotoBaseName(e, a)}.${a.mimeType==="image/png"?"png":"jpg"}`; return `<div class="evidence"><button type="button" class="photo-thumb" data-open-photo="${photoViewerIndex(p,e.id,photoIndex)}" aria-label="放大查看 ${escape(a.name)}"><img src="data:${a.mimeType};base64,${a.dataBase64}" alt="${escape(a.name)}"></button><div><strong class="upload-name-badge" data-upload-badge="${e.id}.${photoIndex}">上传文件名：${escape(uploadName)}</strong><label class="evidence-name-field"><span>自定义照片名称（选填，留空按${e.kind==="日常巡查"?"打卡点":"工作类型"}命名）</span><input type="text" data-field="attachment.${e.id}.${photoIndex}.photoName" value="${escape(a.photoName||"")}" placeholder="${escape(photoPlaceholder)}"></label><small>原文件：${escape(a.name)} · ${escape(a.reason || "人工导入照片")}</small><details><summary>识别原文</summary><pre>${escape(a.ocrText || "暂无识别文字")}</pre></details></div></div>`;}).join("")}</div>` : ""}<div class="event-bottom"><label><input type="checkbox" data-confirm-event="${e.id}" ${e.confirmed ? "checked" : ""}>我已核对时间、路线、地点与工作内容</label><button class="text-button" data-event-photos="${e.id}">${icon("paperclip")}附加照片</button></div></details></article>`;
 }
 function trajectoryDetails(event) {
   const trajectory=event.recognition?.trajectory;
@@ -376,20 +411,124 @@ function photoViewer(){
   state.photoViewer.index=index;
   return `<div class="photo-viewer-backdrop" data-photo-backdrop><section class="photo-viewer" role="dialog" aria-modal="true" aria-label="照片复核"><header><div><strong>${escape(item.event.time||"时间待确认")} · ${escape(item.event.place||"地点待确认")}</strong><span>${escape(roadName(item.event.road))} · ${index+1} / ${photos.length} · ${escape(item.attachment.name)}</span></div><button class="photo-viewer-close" data-close-photo aria-label="关闭照片">×</button></header><div class="photo-viewer-stage"><img src="data:${item.attachment.mimeType};base64,${item.attachment.dataBase64}" alt="${escape(item.attachment.name)}" style="transform:scale(${state.photoViewer.zoom||1})"></div><footer><button data-photo-step="-1" ${index===0?"disabled":""}>上一张</button><button data-photo-zoom="out">缩小</button><button data-photo-zoom="fit">适应窗口</button><button data-photo-zoom="in">放大</button><button data-photo-step="1" ${index===photos.length-1?"disabled":""}>下一张</button></footer></section></div>`;
 }
+function opLabel(op) {
+  if (!op) return `<span class="tag muted">待预检</span>`;
+  return op.action === "reuse"
+    ? `<span class="tag amber">复用官网已有项</span>`
+    : `<span class="tag green">预检通过 · 将新建</span>`;
+}
+function formatConflictList(conflicts = []) {
+  if (!conflicts?.length) return "";
+  return conflicts.map((c) => {
+    const kindName = { schedules: "勤务排班", schedule: "勤务排班", records: "现场记录", record: "现场记录", journals: "巡查日志", journal: "巡查日志" }[c.kind] || "官网记录";
+    return `${kindName}：${c.message || c.reason || "与官网已有记录存在冲突，请核对当天是否重复录入"}`;
+  }).join("\n");
+}
 function submissionPreview(p) {
   let plan;
-  try { plan=state.preflight?.plan||submissionPlan(p,state.people); }
-  catch(error) { return `<p class="inline-note">${escape(error.message)}</p>`; }
-  return plan.records.map(record=>`<section class="submission-preview-record"><h3>${escape(record.payload.roadNum)} · 现场记录</h3><pre class="preview-text">${escape(record.payload.describes)}</pre><p>照片附件 ${record.attachments.map(a=>escape(a.name)).join('、')}</p></section>`).join('')+plan.journals.map(({payload})=>`<section class="submission-preview-record"><h3>巡查日志</h3><dl><dt>路面情况</dt><dd>${escape(payload.roadCondition)}</dd><dt>路产情况</dt><dd>${escape(payload.roadProductCondition)}</dd><dt>建筑控制区情况</dt><dd>${escape(payload.buildControlCondition)}</dd><dt>发现问题</dt><dd>${escape(payload.checkProblem||'未填写')}</dd><dt>已处置事项</dt><dd>${escape(payload.disposed||'未填写')}</dd><dt>待处置事项</dt><dd>${escape(payload.stayDisposed||'未填写')}</dd></dl><pre class="preview-text">${escape(payload.other)}</pre></section>`).join('');
+  try {
+    plan = state.preflight?.plan || submissionPlan(p, state.people, { allowPlaceholderPeople: true });
+  } catch (error) {
+    return `<div class="preview-alert error">${icon("triangle-alert")}<div><strong>还有必填信息需要核对</strong><p>${escape(error.message)}</p></div></div>`;
+  }
+  const ops = state.preflight?.operations || {};
+  const scheduleOp = ops.schedules?.[0];
+  const journalOp = ops.journals?.[0];
+  const totalPhotos = plan.records.reduce((n, r) => n + r.attachments.length, 0);
+  return `
+    <div class="preview-meta-grid">
+      <div><span>巡查日期与时段</span><strong>${escape(p.date)} · ${escape(p.start)}—${escape(p.end)}</strong></div>
+      <div><span>路线与总里程</span><strong>${escape(routeSequence(p))} · ${escape(p.mileage)} km</strong></div>
+      <div><span>巡查人员 / 排班人</span><strong>${escape(p.officers.join("、"))} / ${escape(p.scheduler || "登录后自动同步")}</strong></div>
+      <div><span>巡查车辆 / 附件总数</span><strong>${escape(p.vehicle)} · 共 ${totalPhotos} 张照片</strong></div>
+    </div>
+    <section class="submission-preview-record compact-card">
+      <div class="preview-card-head">
+        <div><span class="preview-step-pill">排班</span><h3>勤务排班计划</h3></div>
+        ${opLabel(scheduleOp)}
+      </div>
+      <p class="preview-subline">路线：${escape(plan.schedules[0]?.payload?.patrolRoute || "")}　·　重点：${escape(p.focus)}</p>
+    </section>
+    ${plan.records.map((record, idx) => {
+      const recOp = (ops.records || []).find((o) => o.clientRef === record.clientRef) || ops.records?.[idx];
+      const stakeRange = record.payload.startKilometer !== undefined
+        ? `K${record.payload.startKilometer}+${String(record.payload.startMeter || 0).padStart(3, "0")} — K${record.payload.endKilometer}+${String(record.payload.endMeter || 0).padStart(3, "0")}`
+        : "";
+      return `<section class="submission-preview-record">
+        <div class="preview-card-head">
+          <div><span class="preview-step-pill">记录 ${idx + 1}</span><h3>${escape(record.payload.roadNum)} · 现场巡查记录</h3></div>
+          ${opLabel(recOp)}
+        </div>
+        <p class="preview-subline">${escape(record.payload.checkStartTime.slice(11, 16))}—${escape(record.payload.checkEndTime.slice(11, 16))}${stakeRange ? `　·　${escape(stakeRange)}` : ""}　·　路况：${escape(p.condition)}</p>
+        <div class="preview-text-box">${escape(record.payload.describes)}</div>
+        <div class="preview-attachments">
+          <span>上传照片（${record.attachments.length} 张，按时间顺序）</span>
+          <div class="preview-attachment-chips">${record.attachments.length ? record.attachments.map((a, i) => `<span class="attachment-chip"><b>${i + 1}</b>${escape(a.name)}</span>`).join("") : '<em class="muted-empty">无照片附件</em>'}</div>
+        </div>
+      </section>`;
+    }).join("")}
+    ${plan.journals.map(({ payload }) => `<section class="submission-preview-record">
+      <div class="preview-card-head">
+        <div><span class="preview-step-pill">日志</span><h3>${escape(payload.title)}</h3></div>
+        ${opLabel(journalOp)}
+      </div>
+      <div class="preview-journal-grid">
+        <div><span>路面情况</span><strong>${escape(payload.roadCondition)}</strong></div>
+        <div><span>路产情况</span><strong>${escape(payload.roadProductCondition)}</strong></div>
+        <div><span>建筑控制区情况</span><strong>${escape(payload.buildControlCondition)}</strong></div>
+        <div><span>发现问题</span><strong>${escape(payload.checkProblem || "无")}</strong></div>
+        <div><span>已处置事项</span><strong>${escape(payload.disposed || "无")}</strong></div>
+        <div><span>待处置事项</span><strong>${escape(payload.stayDisposed || "无")}</strong></div>
+      </div>
+      <div class="preview-text-box">${escape(payload.other)}</div>
+    </section>`).join("")}
+  `;
+}
+function confirmModal() {
+  if (!state.confirmDialog) return "";
+  const { title, message, confirmText, danger } = state.confirmDialog;
+  return `<div class="modal-backdrop confirm-backdrop" data-confirm-cancel><section class="modal confirm-modal" role="alertdialog" aria-modal="true" aria-label="${escape(title)}"><h3>${escape(title)}</h3><p>${escape(message)}</p><div class="modal-actions"><button class="secondary" data-action="confirm-no">取消</button><button class="${danger ? "primary danger-btn" : "primary"}" data-action="confirm-yes">${escape(confirmText)}</button></div></section></div>`;
 }
 function modal() {
   if(state.photoViewer)return photoViewer();
   if (!state.dialog) return "";
   if (state.dialog === "login")
-    return `<div class="modal-backdrop"><section class="modal" role="dialog" aria-modal="true" aria-label="官方系统登录"><div class="section-heading"><h2>连接官方系统</h2><button class="icon-button" data-action="close-dialog" aria-label="关闭">${icon("x")}</button></div><p class="subtitle">复用软件自身的自动登录与滑块处理方案。</p><form id="login-form"><label class="field"><span>账号</span><input name="username" autocomplete="username" list="saved-users" required value="${escape(state.users[0]?.username || "")}"><datalist id="saved-users">${state.users.map((u) => `<option value="${escape(u.username)}">`).join("")}</datalist></label><label class="field"><span>密码</span><input name="password" type="password" autocomplete="current-password" placeholder="已记住的账号可留空使用软件保存凭据"></label><div class="modal-actions">${button("打开官方窗口", "open-official", "secondary", "external-link")}<button class="primary" type="submit" ${state.busy ? "disabled" : ""}>${state.busy || "自动登录"}</button></div></form></section></div>`;
+    return `<div class="modal-backdrop"><section class="modal" role="dialog" aria-modal="true" aria-label="官方系统登录"><div class="section-heading"><h2>连接官方系统</h2><button class="icon-button" data-action="close-dialog" aria-label="关闭">${icon("x")}</button></div><p class="subtitle">复用软件自身的自动登录与滑块处理方案。</p>${state.modalError ? `<div class="preview-alert error">${icon("triangle-alert")}<div><strong>登录提示</strong><p>${escape(state.modalError)}</p></div></div>` : ""}<form id="login-form"><label class="field"><span>账号</span><input name="username" autocomplete="username" list="saved-users" required value="${escape(state.users[0]?.username || "")}"><datalist id="saved-users">${state.users.map((u) => `<option value="${escape(u.username)}">`).join("")}</datalist></label><label class="field"><span>密码</span><input name="password" type="password" autocomplete="current-password" placeholder="已记住的账号可留空使用软件保存凭据"></label><div class="modal-actions">${button("打开官方窗口", "open-official", "secondary", "external-link")}<button class="primary" type="submit" ${state.busy ? "disabled" : ""}>${state.busy || "自动登录"}</button></div></form></section></div>`;
   if (state.dialog === "preview") {
     const p = current();
-    return `<div class="modal-backdrop"><section class="modal wide" role="dialog" aria-modal="true" aria-label="提交预览"><div class="section-heading"><div><p class="eyebrow">REVIEW BEFORE SUBMISSION</p><h2>核对本次巡查</h2></div><button class="icon-button" data-action="close-dialog" aria-label="关闭">${icon("x")}</button></div><div class="preview-summary"><span>${escape(routeSequence(p))}</span><span>${p.date} ${p.start}—${p.end}</span><strong>${p.mileage} km</strong></div>${submissionPreview(p)}${state.preflight ? `<div class="preflight"><h3>官方预检已通过</h3><p>将按每天每条路线一条现场记录提交，并关联同一排班和巡查日志。已有内容按官网预检结果复用，仅新增缺失项目。</p></div>` : '<p class="inline-note">下一步仅执行官方预检。通过后再次点击确认才会写入正式系统。</p>'}<div class="modal-actions">${button("返回修改", "close-dialog", "secondary")}${state.preflight ? button("确认提交至官方系统", "submit-live", "primary", "cloud-upload") : button("执行官方预检", "preflight", "primary", "scan-line")}</div></section></div>`;
+    if (!p) return "";
+    const submitted = p.status === "submitted";
+    const step = submitted ? 3 : state.preflight ? 2 : 1;
+    const online = Boolean(state.status?.authenticated);
+    return `<div class="modal-backdrop"><section class="modal wide preview-modal" role="dialog" aria-modal="true" aria-label="提交预检与发布">
+      <header class="preview-modal-header">
+        <div>
+          <div class="preview-steps">
+            <span class="${step >= 1 ? "active" : ""}"><b>1</b>内容核对</span>
+            <i></i>
+            <span class="${step >= 2 ? "active" : ""}"><b>2</b>官方预检</span>
+            <i></i>
+            <span class="${step >= 3 ? "active" : ""}"><b>3</b>正式发布</span>
+          </div>
+          <h2>${submitted ? "本次巡查已正式提交官网" : state.preflight ? "官方预检已通过，请确认正式发布" : "提交前核对与官方预检"}</h2>
+        </div>
+        <button class="icon-button" data-action="close-dialog" aria-label="关闭">${icon("x")}</button>
+      </header>
+      <div class="preview-modal-body">
+        ${!online && !submitted ? `<div class="preview-alert warn">${icon("wifi-off")}<div><strong>当前尚未连接官方系统</strong><p>你可以先核对下方生成的现场记录、照片命名与巡查日志；执行官方预检前请先登录账号。</p></div>${button("连接官方系统", "login-from-preview", "secondary", "log-in")}</div>` : ""}
+        ${state.modalError ? `<div class="preview-alert error">${icon("triangle-alert")}<div><strong>预检或提交受阻</strong><p>${escape(state.modalError)}</p></div></div>` : ""}
+        ${state.preflight ? `<div class="preview-alert ok">${icon("check-circle-2")}<div><strong>官方预检通过（尚未写入正式数据）</strong><p>排班、${state.preflight.plan.records.length} 条分路线现场记录与 1 份巡查日志已通过冲突核验。点击右下角“确认正式发布至官网”将上传并自动回读核对。</p></div></div>` : ""}
+        ${submitted ? submissionNotice(p) : ""}
+        ${submissionPreview(p)}
+      </div>
+      <footer class="preview-modal-footer">
+        <span class="preview-footer-hint">${submitted ? "官网回读校验已完成" : state.preflight ? "已锁定本次预检计划，正式发布后将回读核对附件与关联" : "第一步仅做只读预检，不会向官网写入任何数据"}</span>
+        <div class="modal-actions">
+          ${button(submitted ? "关闭窗口" : "返回修改", "close-dialog", "secondary")}
+          ${submitted ? "" : !online ? button("先连接官方系统", "login-from-preview", "primary", "log-in") : state.preflight ? button("确认正式发布至官网", "submit-live", "primary", "cloud-upload") : button("执行官方预检", "preflight", "primary", "scan-line")}
+        </div>
+      </footer>
+    </section></div>`;
   }
   return "";
 }
@@ -401,11 +540,27 @@ function render() {
     const p=current();
     if(p&&!hasPatrolContent(p)){state.records=state.records.filter(item=>item.id!==p.id);state.selected="";clearTimeout(saveTimer);persist().catch(()=>{});}
   }
+  const activeEl = document.activeElement;
+  const activeField = activeEl?.dataset?.field || "";
+  const selStart = typeof activeEl?.selectionStart === "number" ? activeEl.selectionStart : null;
+  const selEnd = typeof activeEl?.selectionEnd === "number" ? activeEl.selectionEnd : null;
   const scroll = document.querySelector(".content")?.scrollTop || 0;
-  root.innerHTML = `${sidebar()}<div class="workspace">${header()}<main class="content">${state.page === "overview" ? overview() : state.page === "schedule" ? schedule() : state.page === "patrol" ? patrolEditor() : state.page === "journal" ? journals() : state.page === "records" ? archives() : personnel()}<footer class="page-footer"><span>韵家口巡查工作台</span><span>记录真实工作 · 守护公路通行</span></footer></main></div>${modal()}${state.message ? `<div class="toast" role="status">${icon("info")}${escape(state.message)}</div>` : ""}${state.busy ? `<div class="busy-indicator" role="status"><span class="spinner"></span>${escape(state.busy)}</div>` : ""}`;
+  const modalScroll = document.querySelector(".preview-modal-body")?.scrollTop || 0;
+  root.innerHTML = `${sidebar()}<div class="workspace">${header()}<main class="content">${state.page === "overview" ? overview() : state.page === "schedule" ? schedule() : state.page === "patrol" ? patrolEditor() : state.page === "journal" ? journals() : state.page === "records" ? archives() : personnel()}<footer class="page-footer"><span>韵家口巡查工作台</span><span>记录真实工作 · 守护公路通行</span></footer></main></div>${modal()}${confirmModal()}${state.message ? `<div class="toast" role="status">${icon("info")}${escape(state.message)}</div>` : ""}${state.busy ? `<div class="busy-indicator" role="status"><span class="spinner"></span>${escape(state.busy)}</div>` : ""}`;
   createIcons({ icons, attrs: { "stroke-width": 1.65 } });
   const main = document.querySelector(".content");
   if (main) main.scrollTop = scroll;
+  const modalBody = document.querySelector(".preview-modal-body");
+  if (modalBody) modalBody.scrollTop = modalScroll;
+  if (activeField && !state.dialog && !state.confirmDialog && !state.photoViewer) {
+    const restored = root.querySelector(`[data-field="${CSS.escape(activeField)}"]`);
+    if (restored && restored !== document.activeElement) {
+      restored.focus({ preventScroll: true });
+      if (selStart !== null && typeof restored.setSelectionRange === "function") {
+        try { restored.setSelectionRange(selStart, selEnd ?? selStart); } catch {}
+      }
+    }
+  }
   if (isLocked())
     document
       .querySelectorAll(
@@ -587,9 +742,37 @@ function updateField(key, value) {
   }
   dirty();
 }
+function refreshLiveUploadBadges() {
+  const p = current();
+  if (!p) return;
+  const uploadMap = routeUploadPhotoMap(p);
+  for (const e of p.events) {
+    e.evidence.forEach((a, idx) => {
+      const badge = root.querySelector(`[data-upload-badge="${CSS.escape(`${e.id}.${idx}`)}"]`);
+      if (badge) {
+        const uploadName = uploadMap.get(a.id || a) || `${defaultPhotoBaseName(e, a)}.${a.mimeType === "image/png" ? "png" : "jpg"}`;
+        badge.textContent = `上传文件名：${uploadName}`;
+      }
+    });
+  }
+}
+root.addEventListener("toggle", (e) => {
+  const id = e.target?.dataset?.eventDetails;
+  if (!id) return;
+  if (e.target.open) {
+    state.openEvents.add(id);
+    state.openEvents.delete(`closed:${id}`);
+  } else {
+    state.openEvents.delete(id);
+    state.openEvents.add(`closed:${id}`);
+  }
+}, true);
 root.addEventListener("input", (e) => {
   if (e.target.dataset.field) {
     updateField(e.target.dataset.field, e.target.value);
+    if (e.target.dataset.field.startsWith("attachment.") || e.target.dataset.field.endsWith(".place")) {
+      refreshLiveUploadBadges();
+    }
   }
   if (e.target.id === "record-search") {
     const pos = e.target.selectionStart;
@@ -603,8 +786,15 @@ root.addEventListener("input", (e) => {
 });
 root.addEventListener("change", (e) => {
   if (e.target.dataset.field) {
-    updateField(e.target.dataset.field, e.target.value);
-    render();
+    const key = e.target.dataset.field;
+    updateField(key, e.target.value);
+    // Avoid full DOM replacement when blurring text/time/textarea inputs so clicking
+    // from one input directly into another never drops focus or text selection.
+    if (e.target.tagName === "SELECT" || key === "date" || key.startsWith("routeMileage.")) {
+      render();
+    } else {
+      refreshLiveUploadBadges();
+    }
   }
   if (e.target.dataset.confirmRouteMileage !== undefined) {
     if(isLocked())return;
@@ -667,6 +857,7 @@ async function importBackup(file) {
   });
 }
 document.addEventListener("keydown",event=>{
+  if(state.confirmDialog && event.key==="Escape"){closeConfirm(false);event.preventDefault();return;}
   if(!state.photoViewer)return;
   if(event.key==="Escape"){state.photoViewer=null;render();event.preventDefault();return;}
   if(event.key==="ArrowLeft"||event.key==="ArrowRight"){
@@ -689,18 +880,27 @@ root.addEventListener("submit", (e) => {
     });
     if (!state.status.authenticated)
       throw new Error("登录尚未完成，请查看软件官方窗口");
-    state.dialog = null;
+    const nextDialog = state.returnDialog;
+    state.returnDialog = null;
+    state.dialog = nextDialog || null;
     await syncPeople();
+    if (current()) syncScheduler(current(), state.status, state.people);
     notify("官方系统已连接");
   });
 });
 root.addEventListener("click", async (e) => {
+  if (state.confirmDialog && e.target.matches("[data-confirm-cancel]")) {
+    closeConfirm(false);
+    return;
+  }
   if (state.photoViewer && e.target.matches("[data-photo-backdrop]")) {
     state.photoViewer=null;render();return;
   }
   const b = e.target.closest("button,a");
   if (!b || b.disabled) return;
   const d=b.dataset;
+  if (d.action === "confirm-yes") { closeConfirm(true); return; }
+  if (d.action === "confirm-no") { closeConfirm(false); return; }
   if (d.openPhoto !== undefined) {
     state.photoViewer={index:Number(d.openPhoto),zoom:1};render();return;
   }
@@ -759,13 +959,16 @@ root.addEventListener("click", async (e) => {
     return;
   }
   if (d.addKind) {
-    current().events.push(createEvent(current(), d.addKind));
+    const created = createEvent(current(), d.addKind);
+    current().events.push(created);
+    current().hasUserInput = true;
     dirty();
-    render();
+    focusNewEvent(created.id);
     return;
   }
   if (d.removeEvent) {
-    if (!confirm("删除这项本机工作记录及其照片？")) return;
+    if (!await askConfirm({ title: "删除这项现场记录？", message: "将从本次本机草稿中移除该事项及其附加照片。", confirmText: "确认删除", danger: true })) return;
+    state.openEvents.delete(d.removeEvent);
     current().events = current().events.filter((x) => x.id !== d.removeEvent);
     dirty();
     render();
@@ -802,11 +1005,14 @@ root.addEventListener("click", async (e) => {
       state.tab = "journal";
       render();
       break;
-    case "add-event":
-      p.events.push(createEvent(p));
+    case "add-event": {
+      const created = createEvent(p);
+      p.events.push(created);
+      p.hasUserInput = true;
       dirty();
-      render();
+      focusNewEvent(created.id);
       break;
+    }
     case 'refresh-recognition': {
       const count=refreshRecognition(p);dirty();await persist();
       notify(`已更新 ${count} 项照片识别建议，已确认和手动修改的事项保持原样`);render();break;
@@ -821,8 +1027,8 @@ root.addEventListener("click", async (e) => {
       break;
     case "generate":
       if (
-        p.narrative &&
-        !confirm("将以当前事项重新生成正文，替换你手动编辑的正文？")
+        (p.narrative || Object.values(p.routeNarratives || {}).some(v => String(v || "").trim())) &&
+        !await askConfirm({ title: "重新生成正文？", message: "将以当前录入的事项重新生成各路线正文，替换此前手动编辑过的正文内容。", confirmText: "重新生成" })
       )
         return;
       p.routeNarratives=Object.fromEntries([...new Set(p.events.map(e=>e.road).filter(Boolean))].map(road=>[road,routeNarrative(p,road)]));
@@ -830,7 +1036,10 @@ root.addEventListener("click", async (e) => {
       dirty();
       render();
       break;
+    case "login-from-preview":
     case "login":
+      state.returnDialog = d.action === "login-from-preview" ? "preview" : null;
+      state.modalError = "";
       state.dialog = "login";
       render();
       official("credentials")
@@ -842,6 +1051,8 @@ root.addEventListener("click", async (e) => {
       break;
     case "close-dialog":
       state.dialog = null;
+      state.returnDialog = null;
+      state.modalError = "";
       render();
       break;
     case "open-official":
@@ -897,7 +1108,7 @@ root.addEventListener("click", async (e) => {
         notify("已提交或待恢复记录保留在本机用于核对");
         break;
       }
-      if (!confirm("删除本机巡查草稿及其附件？此操作不会修改官方记录。"))
+      if (!await askConfirm({ title: "删除本机巡查草稿？", message: "删除后将移除本机草稿及附加照片，不会影响官网已有正式记录。", confirmText: "删除草稿", danger: true }))
         return;
       state.records = state.records.filter((a) => a.id !== p.id);
       state.selected = "";
@@ -905,13 +1116,16 @@ root.addEventListener("click", async (e) => {
       render();
       break;
     case "validate":
+      state.modalError = "";
       if (p.status === "submitted") {
-        notify("本次巡查已提交官网，可查看下方回读结果");
+        state.dialog = "preview";
+        render();
         break;
       }
       state.issues = validatePatrol(p);
       if (state.issues.length) {
-        notify(`有 ${state.issues.length} 项需要核对，请查看右侧提示`);
+        notify(`还有 ${state.issues.length} 项待核对，请查看右侧黄色提示框`);
+        render();
       } else {
         if(!['submitting','submission-failed'].includes(p.status))p.status = "ready";
         state.dialog = "preview";
@@ -920,19 +1134,18 @@ root.addEventListener("click", async (e) => {
       }
       break;
     case "preflight":
-      run("正在执行官方预检，不写入正式记录", async () => {
+      run("正在执行官方预检（只读校验，不写入官网）", async () => {
         if (p.status === "submitted")
           throw new Error("本次巡查已提交，禁止重复提交");
         state.status=await official("status");
-        if(!state.status.authenticated)throw new Error("请先登录官方系统");
+        if(!state.status.authenticated)throw new Error("当前未登录官方系统，请先点击“连接官方系统”完成登录");
         await syncPeople();
         if(!["submitting","submission-failed"].includes(p.status))syncScheduler(p,state.status,state.people);
         const plan=submissionPlan(p,state.people);
         const result = await official("submitPlan", plan);
-        if (!result.ready || !result.confirmation?.confirmToken)
-          throw new Error(
-            "预检存在冲突，" + JSON.stringify(result.conflicts || []),
-          );
+        if (!result.ready || !result.confirmation?.confirmToken) {
+          throw new Error(formatConflictList(result.conflicts) || "官网预检发现冲突记录，请核对当天是否已提交");
+        }
         state.preflight = {
           ...result,
           plan,
@@ -941,9 +1154,9 @@ root.addEventListener("click", async (e) => {
       });
       break;
     case "submit-live":
-      run("正式提交并回读核对", async () => {
+      run("正在上传照片并写入官方系统，请勿关闭窗口", async () => {
         if (!state.preflight?.confirmToken)
-          throw new Error("预检已失效，请重新预检");
+          throw new Error("预检令牌已失效，请重新点击“执行官方预检”");
         const plan = {
           ...state.preflight.plan,
           dryRun: false,
@@ -958,19 +1171,17 @@ root.addEventListener("click", async (e) => {
           p.officialVerifiedAt=new Date().toISOString();
           delete p.officialFailure;
           await persist();
-          state.dialog = null;
           state.preflight = null;
-          notify("已提交官方系统，回读核对通过，提交结果已保存在本机记录中");
+          notify("已正式提交至官网并通过回读核对");
         } catch (error) {
           p.status="submission-failed";
           p.officialFailure = error.result || { message: error.message };
           p.submissionAttempts??=[];
           p.submissionAttempts.push({at:new Date().toISOString(),failure:p.officialFailure});
           await persist();
-          state.dialog = null;
           state.preflight = null;
           throw new Error(
-            "提交未完成，原记录和照片已保留。点击“核对并恢复提交”会先核对官网已有内容，再补传缺失项。" +
+            "提交未完成，原记录和照片已保留。可再次执行预检，系统会自动复用官网已创建项并仅补传缺失部分：\n" +
               error.message,
           );
         }

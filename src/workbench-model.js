@@ -346,12 +346,15 @@ export function validatePatrol(p) {
   return issues;
 }
 const OID = "009ee4f252643b7ea9a50e4ed47f0d23";
-// Uploaded copies use location names. Original evidence names remain in local drafts.
+export function defaultPhotoBaseName(event = {}, attachment = {}) {
+  const requested = String(attachment.photoName || event.photoName || "").trim().replace(/\.(?:jpe?g|png)$/i, "");
+  const fallback = event.kind === "日常巡查" ? (event.place || "巡查照片") : (event.kind || event.place || "现场照片");
+  return String(requested || fallback || "现场照片").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/g, "").slice(0, 100) || "现场照片";
+}
+// Routine patrol photos default to checkpoint names; other categories default to category names unless overridden.
 export function patrolAttachmentNames(files) {
   const prepared=files.map(({attachment,event})=>{
-    const requested=String(attachment.photoName||event.photoName||'').trim().replace(/\.(?:jpe?g|png)$/i,'');
-    const fallback=event.kind==='日常巡查'?event.place:(event.kind||event.place);
-    const base=String(requested||fallback||"现场照片").replace(/[<>:"/\\|?*\x00-\x1f]/g,"_").replace(/[. ]+$/g,"").slice(0,100)||"现场照片";
+    const base=defaultPhotoBaseName(event,attachment);
     const extension=attachment.mimeType==="image/png"?"png":"jpg";
     return {attachment,event,base,extension};
   });
@@ -365,21 +368,40 @@ export function patrolAttachmentNames(files) {
     return {...item,name};
   });
 }
+export function routeUploadPhotoMap(p) {
+  const map = new Map();
+  if (!p?.events?.length) return map;
+  const events = [...p.events].sort((a, b) => (a.time || "99:99").localeCompare(b.time || "99:99"));
+  const groups = new Map();
+  for (const event of events) {
+    const key = event.road || "__pending__";
+    if (!groups.has(key)) groups.set(key, []);
+    for (const attachment of event.evidence || []) groups.get(key).push({ attachment, event });
+  }
+  for (const files of groups.values()) {
+    for (const { attachment, name } of patrolAttachmentNames(files)) {
+      map.set(attachment.id || attachment, name);
+    }
+  }
+  return map;
+}
 
 export function buildPlan(
   p,
   people = PERSONNEL,
-  { dryRun = true, confirmToken = "" } = {},
+  { dryRun = true, confirmToken = "", allowPlaceholderPeople = false } = {},
 ) {
   const issues = validatePatrol(p);
   if (issues.length) throw new Error(issues.join("\n"));
   const person = (name) => {
     const found = people.find((candidate) => candidate.name === name);
-    if (!found?.id) throw new Error(`请同步人员信息，${name}缺少官方编号`);
-    return found;
+    if (found?.id) return found;
+    if (allowPlaceholderPeople && name) return { name, id: "pending-sync" };
+    throw new Error(`请先连接官方系统同步人员编号（${name || "排班人"}）`);
   };
   const officers = p.officers.map(person);
-  const scheduler = person(p.scheduler);
+  const schedulerName = p.scheduler || (allowPlaceholderPeople ? p.officers[0] || "待登录同步" : "");
+  const scheduler = person(schedulerName);
   const events = [...p.events].sort((a,b)=>a.time.localeCompare(b.time));
   const roadIds = [...new Set(events.map(event=>event.road))];
   // One official record per route and patrol day, including return visits.
@@ -393,7 +415,7 @@ export function buildPlan(
     plateNumbers: p.vehicle,
     lawEnforcementOfficials: p.officers.join(";"),
     lawEnforcementOfficialsIds: officers.map(person => person.id).join(";"),
-    schedulePersonnel: p.scheduler,
+    schedulePersonnel: schedulerName,
     schedulePersonnelId: scheduler.id,
     patrolRoute: roadNum,
   };

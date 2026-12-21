@@ -2,7 +2,9 @@ const minute=t=>Number(t?.slice(0,2))*60+Number(t?.slice(3));
 function textOf(item){return String(item.source?.ocrText||'').normalize('NFKC');}
 function usable(item){return item.time&&item.date&&item.recognition.timeConfidence>=.9;}
 function apply(item,changes,method){
- Object.assign(item,changes);item.recognition.pointConfidence=Math.max(item.recognition.pointConfidence||0,.95);item.recognition.method=method;
+ Object.assign(item,changes);item.recognition.pointConfidence=Math.max(item.recognition.pointConfidence||0,.95);
+ if(changes.road)item.recognition.directRoadConfidence=Math.max(item.recognition.directRoadConfidence||0,.95);
+ item.recognition.method=method;
  item.recognition.issues=item.recognition.issues.filter(issue=>!['路线需要确认','路线证据冲突','地点证据不足'].includes(issue));
  item.recognition.autoAccepted=item.recognition.issues.length===0;
  item.reason=item.recognition.issues.length?item.recognition.issues.join('，'):method;
@@ -34,7 +36,7 @@ export function applyRouteContext(items){
    const prior=before.slice().reverse().find(p=>p.road&&p.recognition.pointConfidence>=.93&&minute(item.time)-minute(p.time)<=45);
    const next=after.find(p=>p.road&&p.recognition.pointConfidence>=.93&&minute(p.time)-minute(item.time)<=45);
    const visual=item.source?.sceneEvidence;
-   if(!item.recognition.autoAccepted&&visual?.kind==='tunnel'&&visual.score>=.31&&visual.margin>=.015&&(prior?.road==='west'||next?.road==='west')){
+   if(!item.recognition.autoAccepted&&visual?.kind==='tunnel'&&visual.score>=.265&&visual.margin>=.015&&(prior?.road==='west'||next?.road==='west')){
     apply(item,{road:'west',place:'大酉山隧道',point:'',stake:''},'隧道画面特征与相邻西过境点位');
    }
    const booth=/ETC|自助取卡|自助缴费|收费站|客车.{0,4}车道|货车.{0,4}车道/i.test(text);
@@ -52,7 +54,8 @@ export function applyRouteContext(items){
    if(item.place==='高速入口'&&prior?.place==='高速入口'&&prior.road==='g6'&&minute(item.time)-minute(prior.time)<=8&&/万方城/.test(text)){apply(item,{road:'g6',place:'朝阳互通立交区',point:'chaoyang',stake:'K1800+500'},'驶入高速后的朝阳立交位置');}
    const returned=before.slice().reverse().find(p=>p.road==='west'&&/西宁西收费站/.test(p.place)&&minute(item.time)-minute(p.time)<=45);
    if(item.transition&&returned&&(!next||next.road!=='west')&&minute(item.time)-minute(returned.time)>=8){apply(item,{road:'west',place:'西过境出口',point:'',stake:''},'西宁西返程后的共用出口位置');}
-   if(prior?.road==='west'&&/大酉山隧道/.test(prior.place)&&minute(item.time)-minute(prior.time)<=45&&(connector||item.place==='朝阳互通立交区')&&(!next||next.road!=='west')){apply(item,{road:'west',place:'西过境出口',point:'',stake:''},'返程隧道后的驶离位置');}
+   const exitSign=/大型车靠右/.test(text)&&minute(item.time)-minute(prior?.time||item.time)<=12;
+   if(prior?.road==='west'&&(/大酉山隧道|西过境出口/.test(prior.place))&&minute(item.time)-minute(prior.time)<=45&&(connector||exitSign||item.place==='朝阳互通立交区')&&(!next||next.road!=='west'||!next.place||/西过境出口|高速入口/.test(next.place))){apply(item,{road:'west',place:'西过境出口',point:'',stake:''},'返程隧道后的驶离位置');}
   }
  }
  return items;
