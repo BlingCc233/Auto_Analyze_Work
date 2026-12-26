@@ -77,7 +77,7 @@ jobs:
             --config.win.artifactName=Yunjiaokou-Patrol-${{ env.RELEASE_TAG }}-${{ matrix.suffix }}.exe
 
       - name: Upload installer
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.suffix }}
           path: dist/Yunjiaokou-Patrol-${{ env.RELEASE_TAG }}-${{ matrix.suffix }}.exe
@@ -123,7 +123,7 @@ jobs:
             --config.mac.artifactName=Yunjiaokou-Patrol-${{ env.RELEASE_TAG }}-macOS-arm64.dmg
 
       - name: Upload DMG
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: macOS-arm64
           path: dist/Yunjiaokou-Patrol-${{ env.RELEASE_TAG }}-macOS-arm64.dmg
@@ -203,7 +203,7 @@ jobs:
           test -f squashfs-root/resources/app.asar
 
       - name: Upload Linux and UOS packages
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: Linux-UOS-aarch64
           path: |
