@@ -40,10 +40,10 @@ jobs:
             suffix: Win10-11-x64
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -77,7 +77,7 @@ jobs:
             --config.win.artifactName=Yunjiaokou-Patrol-${{ env.RELEASE_TAG }}-${{ matrix.suffix }}.exe
 
       - name: Upload installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: ${{ matrix.suffix }}
           path: dist/Yunjiaokou-Patrol-${{ env.RELEASE_TAG }}-${{ matrix.suffix }}.exe
@@ -88,10 +88,10 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -123,7 +123,7 @@ jobs:
             --config.mac.artifactName=Yunjiaokou-Patrol-${{ env.RELEASE_TAG }}-macOS-arm64.dmg
 
       - name: Upload DMG
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: macOS-arm64
           path: dist/Yunjiaokou-Patrol-${{ env.RELEASE_TAG }}-macOS-arm64.dmg
@@ -134,10 +134,10 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -203,7 +203,7 @@ jobs:
           test -f squashfs-root/resources/app.asar
 
       - name: Upload Linux and UOS packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: Linux-UOS-aarch64
           path: |
@@ -220,10 +220,10 @@ jobs:
       - build-linux
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Download release files
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           path: release-files
           merge-multiple: true
@@ -233,13 +233,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ env.RELEASE_TAG }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.assets[].id' \
-              | xargs -r -I{} gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/{}"
+          set -euo pipefail
+          # 草稿(draft)发布用 REST 的 /releases/tags/{tag} 查不到（返回 404），
+          # 所以统一用 gh release view（走 GraphQL）按 tag 查找已存在的发布。
+          release_id="$(gh release view "$TAG" --json databaseId --jq '.databaseId' 2>/dev/null || true)"
+          if [[ -n "$release_id" ]]; then
+            echo "Release $TAG 已存在（id=$release_id），清理旧资产后重新上传。"
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets" \
+              --jq '.[].id' > asset-ids.txt
+            while read -r asset_id; do
+              [[ -n "$asset_id" ]] || continue
+              gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
+            done < asset-ids.txt
             gh release upload "$TAG" release-files/* --clobber
+            if [[ "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" == "true" ]]; then
+              echo "发布草稿 $TAG。"
+              gh release edit "$TAG" --draft=false --latest
+            fi
           else
             gh release create "$TAG" release-files/* \
               --target "$GITHUB_SHA" \
               --title "$TAG" \
-              --generate-notes
+              --generate-notes \
+              --latest
           fi
