@@ -306,7 +306,7 @@ function submissionNotice(p) {
   const rows=p.officialResult?.results?.records||[];
   if(p.status==='submitted')return `<section class="submission-notice success"><strong>官网已提交并回读核对</strong><p>${rows.map(r=>`${escape(r.readback?.roadNum||'')} · 记录 ${escape(r.readback?.recordNum||r.recordId)} · ${(r.attachments||[]).length} 张照片`).join('　/　')}</p><p>排班、现场记录及巡查日志已关联。本机保留原始照片与提交结果。</p></section>`;
   if(!['submitting','submission-failed'].includes(p.status))return '';
-  return `<section class="submission-notice failure" role="alert"><strong>提交未完成，尚未归档为官网完成记录</strong><p>${escape(p.officialFailure?.error?.message||p.officialFailure?.message||'上次提交中断，需要核对官网已有内容。')}</p><p>原始照片和填写内容已保留。恢复前先预检，复用已有排班及记录，仅补传缺失项目。</p>${button('核对并恢复提交','validate','primary','refresh-cw')}</section>`;
+  return `<section class="submission-notice failure" role="alert"><strong>提交未完成，尚未归档为官网完成记录</strong><p>${escape(p.officialFailure?.error?.message||p.officialFailure?.message||'上次提交中断，需要核对官网已有内容。')}</p><p>原始照片和填写内容已保留。恢复前先预检，复用已有排班及记录，仅补传缺失项目；如需调整本机草稿，可先解锁编辑。</p><div class="actions">${button('核对并恢复提交','validate','primary','refresh-cw')}${button('解锁并继续修改','unlock-edit','secondary','pencil')}</div></section>`;
 }
 function routeMileageFields(p) {
   const routes=normalizePatrolMileage(p);
@@ -524,7 +524,7 @@ function modal() {
       <footer class="preview-modal-footer">
         <span class="preview-footer-hint">${submitted ? "官网回读校验已完成" : state.preflight ? "已锁定本次预检计划，正式发布后将回读核对附件与关联" : "第一步仅做只读预检，不会向官网写入任何数据"}</span>
         <div class="modal-actions">
-          ${button(submitted ? "关闭窗口" : "返回修改", "close-dialog", "secondary")}
+          ${button(submitted ? "关闭窗口" : ["submitting","submission-failed"].includes(p.status) ? "解锁并返回修改" : "返回修改", ["submitting","submission-failed"].includes(p.status) ? "unlock-edit" : "close-dialog", "secondary")}
           ${submitted ? "" : !online ? button("先连接官方系统", "login-from-preview", "primary", "log-in") : state.preflight ? button("确认正式发布至官网", "submit-live", "primary", "cloud-upload") : button("执行官方预检", "preflight", "primary", "scan-line")}
         </div>
       </footer>
@@ -1050,6 +1050,18 @@ root.addEventListener("click", async (e) => {
         .catch(() => {});
       break;
     case "close-dialog":
+      state.dialog = null;
+      state.returnDialog = null;
+      state.modalError = "";
+      render();
+      break;
+    case "unlock-edit":
+      if (p && ["submitting", "submission-failed"].includes(p.status)) {
+        p.status = "draft";
+        state.preflight = null;
+        await persist();
+        notify("已解锁编辑。若修改排班相关时间或路线，请在官网核对是否已有旧排班");
+      }
       state.dialog = null;
       state.returnDialog = null;
       state.modalError = "";

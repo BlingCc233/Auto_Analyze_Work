@@ -1058,9 +1058,12 @@ h1{font-size:22px;margin:0 0 12px}p{line-height:1.7;margin:0;color:#52606d;white
 }
 
 function buildPageExecutionScript(operation) {
-  const encoded = Buffer.from(JSON.stringify(operation), "utf8").toString("base64");
+  const safeJson = JSON.stringify(operation)
+    .replace(/</g, "\\u003c")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
   return `(async()=>{"use strict";
-const input=JSON.parse(new TextDecoder().decode(Uint8Array.from(atob("${encoded}"),c=>c.charCodeAt(0))));
+const input=${safeJson};
 const sensitive=/^(authorization|cookie|cookies|password|passwd|pwd|secret|set-cookie|token|tokenkey|access[_-]?token|refresh[_-]?token|localstorage|sessionstorage)$/i;
 const scrub=(value,depth=0,seen=new WeakSet())=>{
   if(depth>12)return"[TRUNCATED]";
